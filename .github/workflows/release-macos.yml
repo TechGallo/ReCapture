@@ -1,0 +1,45 @@
+name: Publicar ReCapture para macOS
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Compilar y preparar el paquete ARM64
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' macos/Probe-Info.plist)
+          test "$RELEASE_TAG" = "v$version"
+          bundle=$(./macos/build-probe.sh --viewer)
+          codesign --verify --deep --strict "$bundle"
+          mkdir -p build/releases
+          ditto -c -k --keepParent "$bundle" "build/releases/ReCapture-$RELEASE_TAG-macOS-arm64.zip"
+          unzip -tq "build/releases/ReCapture-$RELEASE_TAG-macOS-arm64.zip"
+      - name: Publicar en GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" "build/releases/ReCapture-$RELEASE_TAG-macOS-arm64.zip" \
+            --verify-tag --title "ReCapture $RELEASE_TAG" --notes-file - <<'NOTES'
+          ReCapture recupera la Elgato Game Capture HD60 S como visor HDMI de baja latencia para Windows y macOS.
+
+          Esta versión añade una aplicación nativa para Apple Silicon con vídeo 1080p60, audio HDMI, pantalla completa y recuperación automática de la captura. Durante la reproducción evita el reposo por inactividad del Mac y de la pantalla.
+
+          El paquete de macOS tiene firma ad hoc y se ha probado en un Mac mini M4 con macOS 27.2 y una PS5 a 1080p60 SDR. La HD60 S necesita una conexión USB 3 SuperSpeed y una señal HDMI compatible sin HDCP.
+
+          El ejecutable de Windows 11 x64 sigue disponible en el [release v1.0.0](https://github.com/TechGallo/ReCapture/releases/tag/v1.0.0).
+          NOTES
