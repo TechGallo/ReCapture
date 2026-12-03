@@ -33,8 +33,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = Resolve-Path 'build/ReCapture.exe'
-          $resourceReport = & $env:RESOURCE_READER --coff-resources $exe
+          $resourceReport = (& $env:RESOURCE_READER --coff-resources $exe) -join "`n"
           if ($LASTEXITCODE -ne 0) { throw 'No se pudieron leer los recursos del ejecutable.' }
+          Write-Host $resourceReport
           if ($resourceReport -notmatch 'ICON') { throw 'El ejecutable no contiene recursos de icono.' }
           Compress-Archive -LiteralPath $exe -DestinationPath 'build/ReCapture-Windows-x64.zip' -Force
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
