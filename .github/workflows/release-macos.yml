@@ -1,4 +1,4 @@
-name: Publicar ReCapture para macOS
+name: Publicar ReCapture para macOS y Windows
 
 on:
   push:
@@ -9,7 +9,41 @@ permissions:
   contents: write
 
 jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Preparar LLVM-MinGW
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '20261117'
+          $archive = Join-Path $env:RUNNER_TEMP "llvm-mingw-$version.zip"
+          $directory = Join-Path $env:RUNNER_TEMP "llvm-mingw-$version"
+          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/$version/llvm-mingw-$version-ucrt-x86_64.zip" -OutFile $archive
+          Expand-Archive -LiteralPath $archive -DestinationPath $directory
+          $toolchain = Get-ChildItem -LiteralPath $directory -Directory | Select-Object -First 1
+          "COMPILER=$($toolchain.FullName)\bin\clang++.exe" >> $env:GITHUB_ENV
+          "RESOURCE_COMPILER=$($toolchain.FullName)\bin\llvm-windres.exe" >> $env:GITHUB_ENV
+          "RESOURCE_READER=$($toolchain.FullName)\bin\llvm-readobj.exe" >> $env:GITHUB_ENV
+      - name: Compilar ejecutable Windows x64 con icono
+        run: ./build.ps1 -Compiler "$env:COMPILER" -ResourceCompiler "$env:RESOURCE_COMPILER"
+      - name: Verificar recurso de icono y empaquetar
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Resolve-Path 'build/ReCapture.exe'
+          $resourceReport = & $env:RESOURCE_READER --coff-resources $exe
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudieron leer los recursos del ejecutable.' }
+          if ($resourceReport -notmatch 'ICON') { throw 'El ejecutable no contiene recursos de icono.' }
+          Compress-Archive -LiteralPath $exe -DestinationPath 'build/ReCapture-Windows-x64.zip' -Force
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ReCapture-Windows-x64
+          path: build/ReCapture-Windows-x64.zip
+
   release:
+    needs: windows
     runs-on: macos-26
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -23,6 +57,8 @@ jobs:
           version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' macos/Probe-Info.plist)
           test "$RELEASE_TAG" = "v$version"
           bundle=$(./macos/build-probe.sh --viewer)
+          test -s "$bundle/Contents/Resources/ReCapture.icns"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$bundle/Contents/Info.plist" | grep -qx 'ReCapture'
           codesign --verify --deep --strict "$bundle"
           mkdir -p build/releases
           ditto -c -k --keepParent "$bundle" "build/releases/ReCapture-$RELEASE_TAG-macOS-arm64.zip"
@@ -33,13 +69,14 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          gh release create "$RELEASE_TAG" "build/releases/ReCapture-$RELEASE_TAG-macOS-arm64.zip" \
+          gh run download "$GITHUB_RUN_ID" --name ReCapture-Windows-x64 --dir build/windows-release
+          gh release create "$RELEASE_TAG" \
+            "build/releases/ReCapture-$RELEASE_TAG-macOS-arm64.zip" \
+            "build/windows-release/ReCapture-Windows-x64.zip" \
             --verify-tag --title "ReCapture $RELEASE_TAG" --notes-file - <<'NOTES'
           ReCapture recupera la Elgato Game Capture HD60 S como visor HDMI de baja latencia para Windows y macOS.
 
-          Esta versión añade una aplicación nativa para Apple Silicon con vídeo 1080p60, audio HDMI, pantalla completa y recuperación automática de la captura. Durante la reproducción evita el reposo por inactividad del Mac y de la pantalla.
+          Esta versión incluye aplicaciones compiladas con iconos para macOS Apple Silicon y Windows x64. La versión macOS ofrece vídeo 1080p60 y audio HDMI, pantalla completa y recuperación automática.
 
-          El paquete de macOS tiene firma ad hoc y se ha probado en un Mac mini M4 con macOS 27.2 y una PS5 a 1080p60 SDR. La HD60 S necesita una conexión USB 3 SuperSpeed y una señal HDMI compatible sin HDCP.
-
-          El ejecutable de Windows 11 x64 sigue disponible en el [release v1.0.0](https://github.com/TechGallo/ReCapture/releases/tag/v1.0.0).
+          La HD60 S necesita USB 3 SuperSpeed y una señal HDMI compatible sin HDCP. La validación de captura se ha realizado en un Mac mini M4 con una PS5 a 1080p60 SDR.
           NOTES
