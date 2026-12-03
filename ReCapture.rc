@@ -1,0 +1,3 @@
+#include "resource.h"
+
+IDI_RECAPTURE ICON "icons/ReCapture.ico"

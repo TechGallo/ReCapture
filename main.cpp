@@ -10,6 +10,8 @@
 #include <cstdio>
 #include <cwchar>
 
+#include "resource.h"
+
 using Microsoft::WRL::ComPtr;
 
 namespace {
@@ -600,13 +602,20 @@ int Run(UINT probeDuration, bool previewVideo, bool keepWindow) {
     app.probe.keepWindow = keepWindow;
     app.previewVideo = previewVideo;
     const HINSTANCE instance = GetModuleHandleW(nullptr);
-    WNDCLASSW windowClass{};
+    WNDCLASSEXW windowClass{};
+    windowClass.cbSize = sizeof(windowClass);
     windowClass.style = CS_DBLCLKS;
     windowClass.lpfnWndProc = WindowProcedure;
     windowClass.hInstance = instance;
+    windowClass.hIcon = static_cast<HICON>(LoadImageW(
+        instance, MAKEINTRESOURCEW(IDI_RECAPTURE), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED));
+    windowClass.hIconSm = static_cast<HICON>(LoadImageW(
+        instance, MAKEINTRESOURCEW(IDI_RECAPTURE), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     windowClass.lpszClassName = L"ReCaptureWindow";
-    if (!RegisterClassW(&windowClass)) {
+    if (!RegisterClassExW(&windowClass)) {
         return 1;
     }
     WNDCLASSW videoClass{};

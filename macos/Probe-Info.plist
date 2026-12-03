@@ -4,6 +4,8 @@
 <dict>
     <key>CFBundleExecutable</key>
     <string>ReCaptureProbe</string>
+    <key>CFBundleIconFile</key>
+    <string>ReCapture</string>
     <key>CFBundleIdentifier</key>
     <string>com.techgallo.recapture.probe</string>
     <key>CFBundleName</key>

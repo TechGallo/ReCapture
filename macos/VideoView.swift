@@ -203,7 +203,9 @@ final class VideoRenderer: NSObject, MTKViewDelegate {
         float detail = clamp((center - neighbors) * 0.18, -3.0 / 255.0, 3.0 / 255.0);
         constexpr sampler chromaFilter(coord::normalized, address::clamp_to_edge, filter::linear);
         float4 interpolated = packed.sample(chromaFilter, input.uv);
-        float luma = ((center + detail) * 255.0 - 16.0) / 219.0;
+        float luma = saturate(((center + detail) * 255.0 - 16.0) / 219.0);
+        // Lift the SDR midtones for the preview while preserving black and white.
+        luma += 0.28 * luma * (1.0 - luma);
         float cb = (interpolated.y * 255.0 - 128.0) / 224.0;
         float cr = (interpolated.w * 255.0 - 128.0) / 224.0;
         return float4(saturate(float3(luma + 1.5748 * cr,

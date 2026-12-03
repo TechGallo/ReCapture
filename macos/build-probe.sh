@@ -18,6 +18,7 @@ for helper in start demux; do
 done
 cp "$capture_directory/LICENSE" "$contents/Resources/hd60s/"
 cp "$capture_directory/data/cold-init-replay.txt" "$contents/Resources/hd60s/data/"
+cp "$macos_directory/../icons/ReCapture.icns" "$contents/Resources/ReCapture.icns"
 cp "$macos_directory/Probe-Info.plist" "$contents/Info.plist"
 if [ "$definition" = VIEWER ]; then
     /usr/libexec/PlistBuddy -c 'Set :CFBundleExecutable ReCapture'         -c 'Set :CFBundleIdentifier com.techgallo.recapture'         -c 'Set :CFBundleName ReCapture' "$contents/Info.plist"

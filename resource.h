@@ -1,0 +1,6 @@
+#ifndef RECAPTURE_RESOURCE_H
+#define RECAPTURE_RESOURCE_H
+
+#define IDI_RECAPTURE 101
+
+#endif

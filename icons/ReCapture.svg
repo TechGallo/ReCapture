@@ -1,0 +1,175 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+
+    <radialGradient id="bg-grad" cx="512" cy="512" r="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#141822" />
+      <stop offset="65%" stop-color="#0D1017" />
+      <stop offset="100%" stop-color="#090B10" />
+    </radialGradient>
+
+
+    <clipPath id="front-clip">
+      <rect x="198" y="390" width="532" height="340" rx="42" ry="42" />
+    </clipPath>
+
+    <mask id="outside-front-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024">
+      <rect x="0" y="0" width="1024" height="1024" fill="#FFFFFF" />
+      <rect x="198" y="390" width="532" height="340" rx="42" ry="42" fill="#000000" />
+    </mask>
+
+
+    <filter id="frost-blur" x="0" y="0" width="1024" height="1024" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="3.4" />
+    </filter>
+
+    <filter id="glow-tight" x="0" y="0" width="1024" height="1024" filterUnits="userSpaceOnUse">
+      <feGaussianBlur stdDeviation="6" />
+    </filter>
+
+
+    <radialGradient id="aura-indigo" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#5B4CF5" stop-opacity="0.46" />
+      <stop offset="50%" stop-color="#3730A3" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#1E1B4B" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="aura-top-cyan" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.55" />
+      <stop offset="42%" stop-color="#3B82F6" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#1D4ED8" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="aura-right-cyan" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.58" />
+      <stop offset="45%" stop-color="#4F46E5" stop-opacity="0.24" />
+      <stop offset="100%" stop-color="#312E81" stop-opacity="0" />
+    </radialGradient>
+
+
+    <linearGradient id="back-stroke-grad" x1="294" y1="294" x2="826" y2="634" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E6ECF5" />
+      <stop offset="55%" stop-color="#BAC5D4" />
+      <stop offset="100%" stop-color="#98A4B5" />
+    </linearGradient>
+
+
+    <linearGradient id="glass-base" x1="198" y1="390" x2="730" y2="730" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#CBD5E1" stop-opacity="0.22" />
+      <stop offset="48%" stop-color="#64748B" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#1E293B" stop-opacity="0.18" />
+    </linearGradient>
+
+
+    <linearGradient id="glass-sheen" x1="198" y1="390" x2="540" y2="730" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.11" />
+      <stop offset="65%" stop-color="#E2E8F0" stop-opacity="0.04" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.01" />
+    </linearGradient>
+
+
+    <radialGradient id="inner-top-bleed" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#A5F3FC" stop-opacity="0.48" />
+      <stop offset="45%" stop-color="#38BDF8" stop-opacity="0.20" />
+      <stop offset="100%" stop-color="#2563EB" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="inner-right-bleed" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#A5F3FC" stop-opacity="0.46" />
+      <stop offset="48%" stop-color="#6366F1" stop-opacity="0.20" />
+      <stop offset="100%" stop-color="#3730A3" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="inner-indigo-bleed" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.34" />
+      <stop offset="55%" stop-color="#4338CA" stop-opacity="0.12" />
+      <stop offset="100%" stop-color="#1E1B4B" stop-opacity="0" />
+    </radialGradient>
+
+
+    <linearGradient id="front-rim-grad" x1="198" y1="390" x2="730" y2="730" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D8E0EC" stop-opacity="0.78" />
+      <stop offset="36%" stop-color="#8B98AB" stop-opacity="0.42" />
+      <stop offset="72%" stop-color="#5B6778" stop-opacity="0.36" />
+      <stop offset="100%" stop-color="#8DA3C4" stop-opacity="0.65" />
+    </linearGradient>
+
+
+    <linearGradient id="rim-glow-grad" x1="294" y1="390" x2="730" y2="680" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0" />
+      <stop offset="18%" stop-color="#38BDF8" stop-opacity="0.85" />
+      <stop offset="28%" stop-color="#CFFAFE" stop-opacity="1" />
+      <stop offset="52%" stop-color="#60A5FA" stop-opacity="0.85" />
+      <stop offset="68%" stop-color="#818CF8" stop-opacity="0.95" />
+      <stop offset="86%" stop-color="#CFFAFE" stop-opacity="1" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+    </linearGradient>
+
+    <linearGradient id="rim-core-grad" x1="294" y1="390" x2="730" y2="680" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0" />
+      <stop offset="16%" stop-color="#7DD3FC" stop-opacity="0.8" />
+      <stop offset="28%" stop-color="#FFFFFF" stop-opacity="1" />
+      <stop offset="52%" stop-color="#93C5FD" stop-opacity="0.85" />
+      <stop offset="68%" stop-color="#A5B4FC" stop-opacity="0.95" />
+      <stop offset="86%" stop-color="#FFFFFF" stop-opacity="1" />
+      <stop offset="100%" stop-color="#7DD3FC" stop-opacity="0" />
+    </linearGradient>
+
+
+    <radialGradient id="hotspot-glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95" />
+      <stop offset="35%" stop-color="#7DD3FC" stop-opacity="0.55" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+
+  <g id="background">
+    <rect width="1024" height="1024" fill="url(#bg-grad)" />
+  </g>
+
+
+  <g id="ambient-glow">
+    <ellipse cx="696" cy="492" rx="120" ry="158" fill="url(#aura-indigo)" />
+    <ellipse cx="478" cy="392" rx="205" ry="74" fill="url(#aura-top-cyan)" />
+    <ellipse cx="728" cy="548" rx="70" ry="132" fill="url(#aura-right-cyan)" />
+  </g>
+
+
+  <g id="back-frame" mask="url(#outside-front-mask)">
+    <rect x="294" y="294" width="532" height="340" rx="42" ry="42" fill="none" stroke="url(#back-stroke-grad)" stroke-width="5.5" />
+  </g>
+
+
+  <g id="front-glass" clip-path="url(#front-clip)">
+
+    <rect x="198" y="390" width="532" height="340" rx="42" ry="42" fill="#11151E" fill-opacity="0.64" />
+
+
+    <rect x="294" y="294" width="532" height="340" rx="42" ry="42" fill="none" stroke="#D8E3F2" stroke-width="6.5" stroke-opacity="0.34" filter="url(#frost-blur)" />
+
+
+    <rect x="198" y="390" width="532" height="340" rx="42" ry="42" fill="url(#glass-base)" />
+
+
+    <polygon points="198,390 636,390 340,730 198,730" fill="url(#glass-sheen)" />
+
+
+    <ellipse cx="684" cy="436" rx="108" ry="96" fill="url(#inner-indigo-bleed)" />
+    <ellipse cx="472" cy="390" rx="185" ry="62" fill="url(#inner-top-bleed)" />
+    <ellipse cx="730" cy="548" rx="64" ry="126" fill="url(#inner-right-bleed)" />
+  </g>
+
+
+  <g id="front-rim">
+    <rect x="198" y="390" width="532" height="340" rx="42" ry="42" fill="none" stroke="url(#front-rim-grad)" stroke-width="3.2" />
+
+
+    <path d="M 294 390 H 688 A 42 42 0 0 1 730 432 V 680" fill="none" stroke="url(#rim-glow-grad)" stroke-width="8.5" stroke-linecap="round" filter="url(#glow-tight)" opacity="0.9" />
+
+    <path d="M 294 390 H 688 A 42 42 0 0 1 730 432 V 680" fill="none" stroke="url(#rim-core-grad)" stroke-width="3.5" stroke-linecap="round" />
+
+
+    <ellipse cx="472" cy="390" rx="76" ry="7" fill="url(#hotspot-glow)" />
+    <ellipse cx="730" cy="548" rx="7" ry="68" fill="url(#hotspot-glow)" />
+  </g>
+</svg>

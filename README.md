@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="icons/ReCapture.jpg" alt="ReCapture" width="220">
+</p>
+
 # ReCapture
 
 ReCapture recupera la Elgato Game Capture HD60 S como visor HDMI de baja latencia para Windows y macOS. Conecta una consola, una cámara u otra fuente HDMI compatible con la capturadora para ver su señal y escuchar su audio por la salida predeterminada. El objetivo es mostrar hasta 1080p60 con poco consumo y una integración nativa en cada sistema.
