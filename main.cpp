@@ -2,14 +2,15 @@
 #include <dbt.h>
 #include <shellapi.h>
 #include <dshow.h>
-#include <d3d9.h>
-#include <vmr9.h>
 #include <dvdmedia.h>
 #include <wrl/client.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <cwchar>
 
+#include "d3d11_renderer.h"
+#include "dshow_sink.h"
 #include "resource.h"
 
 using Microsoft::WRL::ComPtr;
@@ -142,22 +143,11 @@ struct Capture {
     ComPtr<IGraphBuilder> graph;
     ComPtr<IMediaControl> control;
     ComPtr<IMediaEventEx> events;
-    ComPtr<IVMRWindowlessControl9> display;
-    ComPtr<IQualProp> quality;
+    ComPtr<IBaseFilter> videoSink;
     ComPtr<IAMAudioRendererStats> audioStats;
     ComPtr<IAMAnalogVideoDecoder> signalDecoder;
 
-    void Resize(HWND window) const {
-        if (display) {
-            RECT area{};
-            GetClientRect(window, &area);
-            if (area.right > 0 && area.bottom > 0) {
-                display->SetVideoPosition(nullptr, &area);
-            }
-        }
-    }
-
-    void Start(HWND window, HWND videoWindow, bool previewVideo) {
+    void Start(HWND window, LatestFrameMailbox& mailbox, D3D11Renderer& renderer, bool previewVideo) {
         auto video = FindSource(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S");
         if (!video) {
             throw CaptureError{L"Game Capture HD60 S", HRESULT_FROM_WIN32(ERROR_NOT_FOUND)};
@@ -173,15 +163,11 @@ struct Capture {
         Check(graph->AddFilter(video.Get(), L"HD60 S - video"), L"Abrir vídeo de HD60 S");
         Check(graph->AddFilter(audio.Get(), L"HD60 S - audio"), L"Abrir audio de HD60 S");
 
-        auto renderer = Create<IBaseFilter>(CLSID_VideoMixingRenderer9, L"Crear renderizador VMR-9");
-        Check(graph->AddFilter(renderer.Get(), L"VMR-9"), L"Añadir renderizador de vídeo");
-        ComPtr<IVMRFilterConfig9> rendererConfig;
-        Check(renderer.As(&rendererConfig), L"Consultar configuración del renderizador");
-        Check(rendererConfig->SetRenderingMode(VMR9Mode_Windowless), L"Configurar renderizador");
-        Check(renderer.As(&display), L"Consultar salida de vídeo");
-        Check(display->SetVideoClippingWindow(videoWindow), L"Asignar ventana de vídeo");
-        Check(display->SetAspectRatioMode(VMR9ARMode_LetterBox), L"Configurar proporción de vídeo");
-        renderer->QueryInterface(IID_IQualProp, reinterpret_cast<void**>(quality.GetAddressOf()));
+        videoSink = CreateD3D11VideoSinkFilter(&mailbox);
+        if (!videoSink) {
+            Check(E_OUTOFMEMORY, L"Crear renderizador D3D11");
+        }
+        Check(graph->AddFilter(videoSink.Get(), L"D3D11 Video Sink"), L"Añadir renderizador de vídeo");
 
         ComPtr<IPin> videoPin;
         Check(builder->FindPin(video.Get(), PINDIR_OUTPUT, &PIN_CATEGORY_CAPTURE,
@@ -189,12 +175,12 @@ struct Capture {
         Prefer1080p60(videoPin.Get());
         if (previewVideo) {
             const HRESULT result = builder->RenderStream(&PIN_CATEGORY_PREVIEW, &MEDIATYPE_Video,
-                                                          video.Get(), nullptr, renderer.Get());
+                                                          video.Get(), nullptr, videoSink.Get());
             Check(result, L"Conectar vista previa al renderizador");
             std::puts(result == VFW_S_NOPREVIEWPIN ? "Video: vista previa (Smart Tee)."
                                                  : "Video: salida de vista previa del controlador.");
         } else {
-            Check(builder->RenderStream(nullptr, nullptr, videoPin.Get(), nullptr, renderer.Get()),
+            Check(builder->RenderStream(nullptr, nullptr, videoPin.Get(), nullptr, videoSink.Get()),
                   L"Conectar vídeo al renderizador");
             std::puts("Video: salida de captura directa.");
         }
@@ -210,7 +196,7 @@ struct Capture {
 
         MediaType connectedVideo;
         ComPtr<IPin> rendererInput;
-        Check(builder->FindPin(renderer.Get(), PINDIR_INPUT, nullptr, nullptr, FALSE, 0,
+        Check(builder->FindPin(videoSink.Get(), PINDIR_INPUT, nullptr, nullptr, FALSE, 0,
                                &rendererInput), L"Encontrar entrada del renderizador");
         Check(rendererInput->ConnectionMediaType(&connectedVideo.value), L"Leer formato real de vídeo");
         const auto format = ReadVideoFormat(connectedVideo.value);
@@ -237,7 +223,8 @@ struct Capture {
               L"Consultar eventos de captura");
         Check(events->SetNotifyWindow(reinterpret_cast<OAHWND>(window), graphMessage, 0),
               L"Activar eventos de captura");
-        Resize(videoWindow);
+        mailbox.ResetMetrics();
+        renderer.ResetMetrics();
         Check(control->Run(), L"Iniciar reproducción");
         std::puts("Reproduccion iniciada.");
     }
@@ -249,16 +236,15 @@ struct Capture {
         if (control) {
             control->Stop();
         }
-        quality.Reset();
         audioStats.Reset();
         signalDecoder.Reset();
-        display.Reset();
+        videoSink.Reset();
         events.Reset();
         control.Reset();
         graph.Reset();
     }
 
-    bool ReportProbe(int drawn) const {
+    bool ReportProbe(const LatestFrameMailbox& mailbox, const D3D11Renderer& renderer, uint64_t drawn) const {
         if (audioStats) {
             constexpr struct { DWORD id; const char* label; } counters[] = {
                 {AM_AUDREND_STAT_PARAM_BREAK_COUNT, "Interrupciones de audio"},
@@ -277,15 +263,20 @@ struct Capture {
                 }
             }
         }
-        int dropped = 0;
-        if (drawn < 0) {
-            std::puts("El renderizador no ofrece el contador de fotogramas.");
-            return false;
+        const auto stats = renderer.GetStats();
+        const uint64_t received = mailbox.ReceivedFrames();
+        const uint64_t dropped = mailbox.DroppedFrames();
+        std::printf("Fotogramas recibidos: %llu.\n", static_cast<unsigned long long>(received));
+        std::printf("Fotogramas presentados: %llu.\n", static_cast<unsigned long long>(drawn));
+        std::printf("Descartados en el renderizador: %llu.\n", static_cast<unsigned long long>(dropped));
+        if (stats.avgLatencyMs > 0.0 || stats.maxLatencyMs > 0.0) {
+            std::printf("Latencia recepcion a presentacion (ms): media %.2f, maximo %.2f.\n",
+                        stats.avgLatencyMs, stats.maxLatencyMs);
         }
-        std::printf("Fotogramas presentados: %d.\n", drawn);
-        if (quality->get_FramesDroppedInRenderer(&dropped) == S_OK) {
-            std::printf("Descartados en el renderizador: %d.\n", dropped);
-        }
+        std::printf("Presentacion DXGI: FlipDiscard, MaxFrameLatency=1, BufferCount=%u, AllowTearing=%d (soportado=%d).\n",
+                    stats.bufferCount,
+                    stats.tearingActive ? 1 : 0,
+                    stats.tearingSupported ? 1 : 0);
         return drawn > 0;
     }
 };
@@ -324,18 +315,16 @@ struct Probe {
     bool keepWindow = false;
     ULONGLONG started{};
     ULONGLONG previousTick{};
-    int previousDrawn = -1;
+    uint64_t previousDrawn = 0;
+    bool hasPreviousDrawn = false;
     double worstRate = 0;
     bool hasRate = false;
 
-    void Tick(HWND window, Capture& capture) {
+    void Tick(HWND window, Capture& capture, const LatestFrameMailbox& mailbox, const D3D11Renderer& renderer) {
         const auto now = GetTickCount64();
-        int drawn = -1;
-        if (!capture.quality || capture.quality->get_FramesDrawn(&drawn) != S_OK) {
-            drawn = -1;
-        }
-        if (previousDrawn >= 0 && drawn >= previousDrawn && now > previousTick) {
-            const double rate = 1000.0 * (drawn - previousDrawn) / (now - previousTick);
+        const uint64_t drawn = renderer.PresentedFrames();
+        if (hasPreviousDrawn && drawn >= previousDrawn && now > previousTick) {
+            const double rate = 1000.0 * static_cast<double>(drawn - previousDrawn) / static_cast<double>(now - previousTick);
             if (!hasRate || rate < worstRate) {
                 worstRate = rate;
                 hasRate = true;
@@ -343,6 +332,7 @@ struct Probe {
         }
         previousTick = now;
         previousDrawn = drawn;
+        hasPreviousDrawn = true;
         if (now - started < durationMs - 30) {
             return;
         }
@@ -350,7 +340,7 @@ struct Probe {
         if (hasRate) {
             std::printf("Peor intervalo de aproximadamente 1 s: %.1f fps.\n", worstRate);
         }
-        const bool rendered = capture.ReportProbe(drawn);
+        const bool rendered = capture.ReportProbe(mailbox, renderer, drawn);
         std::fflush(stdout);
         KillTimer(window, probeTimer);
         durationMs = 0;
@@ -367,26 +357,23 @@ struct Probe {
 };
 
 struct App {
+    LatestFrameMailbox mailbox;
+    D3D11Renderer renderer;
     Capture capture;
-    HWND videoWindow{};
     ViewerState state = ViewerState::Connecting;
     WINDOWPLACEMENT windowedPlacement{};
     Probe probe;
     bool previewVideo = true;
     bool connecting = false;
+    bool isFullscreen = false;
 
     void SetState(HWND window, ViewerState next) {
         if (state == next) {
             return;
         }
         state = next;
-        if (next == ViewerState::Playing) {
-            ShowWindow(videoWindow, SW_SHOWNOACTIVATE);
-            InvalidateRect(videoWindow, nullptr, FALSE);
-        } else {
-            ShowWindow(videoWindow, SW_HIDE);
-        }
-        InvalidateRect(window, nullptr, FALSE);
+        renderer.SetActive(next == ViewerState::Playing);
+        InvalidateRect(window, nullptr, next != ViewerState::Playing ? TRUE : FALSE);
         std::fwprintf(stderr, L"%ls\n", next == ViewerState::Playing ? L"Señal activa" : StatusText(next));
     }
 
@@ -416,7 +403,7 @@ struct App {
         KillTimer(window, captureTimer);
         connecting = true;
         try {
-            capture.Start(window, videoWindow, previewVideo);
+            capture.Start(window, mailbox, renderer, previewVideo);
             ReadSignal(window);
         } catch (const CaptureError& error) {
             const auto reason = ErrorState(error.code);
@@ -433,17 +420,11 @@ struct App {
         return capture.control != nullptr;
     }
 
-    void ResizeVideo(HWND window) {
-        if (videoWindow) {
-            RECT area{};
-            GetClientRect(window, &area);
-            MoveWindow(videoWindow, 0, 0, area.right, area.bottom, TRUE);
-        }
-    }
-
     void ToggleFullscreen(HWND window) {
         const LONG_PTR style = GetWindowLongPtrW(window, GWL_STYLE);
         if (!(style & WS_OVERLAPPEDWINDOW)) {
+            isFullscreen = false;
+            renderer.SetFullscreen(false);
             SetWindowLongPtrW(window, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
             SetWindowPlacement(window, &windowedPlacement);
             SetWindowPos(window, nullptr, 0, 0, 0, 0,
@@ -463,33 +444,10 @@ struct App {
         SetWindowLongPtrW(window, GWL_STYLE, style & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE));
         SetWindowPos(window, nullptr, area.left, area.top, area.right - area.left,
                      area.bottom - area.top, SWP_NOZORDER | SWP_FRAMECHANGED);
+        isFullscreen = true;
+        renderer.SetFullscreen(true);
     }
 };
-
-LRESULT CALLBACK VideoProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
-    switch (message) {
-    case WM_NCHITTEST:
-        return HTTRANSPARENT;
-    case WM_SIZE: {
-        const auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(GetParent(window), GWLP_USERDATA));
-        if (app) {
-            app->capture.Resize(window);
-        }
-        return 0;
-    }
-    case WM_PAINT: {
-        const auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(GetParent(window), GWLP_USERDATA));
-        PAINTSTRUCT paint{};
-        HDC dc = BeginPaint(window, &paint);
-        if (!app || !app->capture.display || FAILED(app->capture.display->RepaintVideo(window, dc))) {
-            FillRect(dc, &paint.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        }
-        EndPaint(window, &paint);
-        return 0;
-    }
-    }
-    return DefWindowProcW(window, message, wParam, lParam);
-}
 
 LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     if (message == WM_NCCREATE) {
@@ -512,20 +470,34 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             }
             return 0;
         }
+        if (wParam == 'V' && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)) {
+            if (!(lParam & (1L << 30))) {
+                const bool enabled = app->renderer.ToggleAllowTearing();
+                std::fwprintf(stderr, L"Modo ALLOW_TEARING (VRR fullscreen): %ls\n",
+                              enabled ? L"activado" : L"desactivado");
+            }
+            return 0;
+        }
         if (wParam == VK_ESCAPE && !(GetWindowLongPtrW(window, GWL_STYLE) & WS_OVERLAPPEDWINDOW)) {
             app->ToggleFullscreen(window);
             return 0;
         }
         break;
-    case WM_SIZE:
-        app->ResizeVideo(window);
+    case WM_SIZE: {
+        const bool minimized = (wParam == SIZE_MINIMIZED) || LOWORD(lParam) == 0 || HIWORD(lParam) == 0;
+        app->renderer.SetWindowSize(LOWORD(lParam), HIWORD(lParam), minimized);
         return 0;
-    case WM_DISPLAYCHANGE:
-        if (app->capture.display) {
-            app->capture.display->DisplayModeChanged();
+    }
+    case WM_ERASEBKGND:
+        if (app->state == ViewerState::Playing) {
+            return 1;
         }
-        return 0;
+        break;
     case WM_PAINT: {
+        if (app->state == ViewerState::Playing) {
+            ValidateRect(window, nullptr);
+            return 0;
+        }
         PAINTSTRUCT paint{};
         HDC dc = BeginPaint(window, &paint);
         RECT area{};
@@ -570,7 +542,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         break;
     case WM_TIMER:
         if (wParam == probeTimer) {
-            app->probe.Tick(window, app->capture);
+            app->probe.Tick(window, app->capture, app->mailbox, app->renderer);
             return 0;
         }
         if (wParam == captureTimer) {
@@ -589,13 +561,14 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         KillTimer(window, captureTimer);
         KillTimer(window, probeTimer);
         app->capture.Stop();
+        app->renderer.Stop();
         PostQuitMessage(0);
         return 0;
     }
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-int Run(UINT probeDuration, bool previewVideo, bool keepWindow) {
+int Run(UINT probeDuration, bool previewVideo, bool keepWindow, bool allowTearing) {
     App app;
     const bool probe = probeDuration != 0;
     app.probe.durationMs = probeDuration;
@@ -618,27 +591,17 @@ int Run(UINT probeDuration, bool previewVideo, bool keepWindow) {
     if (!RegisterClassExW(&windowClass)) {
         return 1;
     }
-    WNDCLASSW videoClass{};
-    videoClass.lpfnWndProc = VideoProcedure;
-    videoClass.hInstance = instance;
-    videoClass.lpszClassName = L"ReCaptureVideo";
-    if (!RegisterClassW(&videoClass)) {
-        return 1;
-    }
     HWND window = CreateWindowExW(0, windowClass.lpszClassName, L"ReCapture",
-                                  WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                                  WS_OVERLAPPEDWINDOW,
                                   CW_USEDEFAULT, CW_USEDEFAULT, 976, 579,
                                   nullptr, nullptr, instance, &app);
     if (!window) {
         return 1;
     }
-    app.videoWindow = CreateWindowExW(0, videoClass.lpszClassName, nullptr, WS_CHILD,
-                                     0, 0, 0, 0, window, nullptr, instance, nullptr);
-    if (!app.videoWindow) {
+    if (!app.renderer.Start(window, &app.mailbox, allowTearing)) {
         DestroyWindow(window);
         return 1;
     }
-    app.ResizeVideo(window);
     ShowWindow(window, probe && !keepWindow ? SW_SHOWNOACTIVATE : SW_SHOW);
     if (!app.Connect(window) && probe && !keepWindow) {
         DestroyWindow(window);
@@ -668,9 +631,12 @@ int RunFromArguments(int argc, wchar_t** argv) {
     UINT probeDuration = 0;
     bool previewVideo = true;
     bool keepWindow = false;
+    bool allowTearing = false;
     for (int index = 1; index < argc; ++index) {
         if (wcscmp(argv[index], L"--direct-video") == 0) {
             previewVideo = false;
+        } else if (wcscmp(argv[index], L"--allow-tearing") == 0) {
+            allowTearing = true;
         } else if (wcscmp(argv[index], L"--probe") == 0 || wcscmp(argv[index], L"--monitor") == 0) {
             keepWindow = wcscmp(argv[index], L"--monitor") == 0;
             probeDuration = 5000;
@@ -684,14 +650,14 @@ int RunFromArguments(int argc, wchar_t** argv) {
                 probeDuration = static_cast<UINT>(seconds) * 1000;
             }
         } else {
-            std::fputs("Uso: ReCapture [--probe [segundos] | --monitor [segundos]] [--direct-video]\n", stderr);
+            std::fputs("Uso: ReCapture [--probe [segundos] | --monitor [segundos]] [--direct-video] [--allow-tearing]\n", stderr);
             return 2;
         }
     }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
         return 1;
     }
-    const int result = Run(probeDuration, previewVideo, keepWindow);
+    const int result = Run(probeDuration, previewVideo, keepWindow, allowTearing);
     CoUninitialize();
     return result;
 }

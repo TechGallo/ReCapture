@@ -24,7 +24,7 @@ Para compilar con Xcode, ejecuta `./macos/build-probe.sh --viewer`. El paquete q
 2. Conecta la fuente al HDMI de entrada y cierra 4K Capture Utility si está abierta.
 3. Abre `ReCapture.exe`. La aplicación detecta la HD60 S automáticamente.
 
-Puedes mover y redimensionar la ventana. Haz doble clic en la imagen o pulsa **Ctrl+F** para alternar la pantalla completa. **Esc** restaura la ventana. Ajusta el volumen de ReCapture desde el mezclador de Windows.
+Puedes mover y redimensionar la ventana. Haz doble clic en la imagen o pulsa **Ctrl+F** para alternar la pantalla completa (y **Ctrl+Shift+V** o `--allow-tearing` para activar VRR en pantalla completa sin bordes). **Esc** restaura la ventana. Ajusta el volumen de ReCapture desde el mezclador de Windows.
 
 | Mensaje | Qué significa |
 | --- | --- |
@@ -49,4 +49,4 @@ Start-Process -FilePath .\build\ReCapture.exe -ArgumentList '--probe', '25' -Wai
 Get-Content -LiteralPath $probeLog
 ```
 
-`--monitor` toma las mismas medidas y deja el visor abierto al terminar. El [plan de acción](PLAN.md) recoge las pruebas realizadas y sus resultados.
+`--monitor` toma las mismas medidas y deja el visor abierto al terminar; `--allow-tearing` habilita presentación sin espera de VSync en pantalla completa sin bordes si el monitor/GPU lo soporta. El [plan de acción](PLAN.md) recoge las pruebas realizadas y sus resultados.
