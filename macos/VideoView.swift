@@ -1,93 +1,170 @@
-import Darwin
-import MetalKit
+import CoreVideo
+import Metal
 import OSLog
+import QuartzCore
 import os
 
-final class LatestVideoFrame: @unchecked Sendable {
-    static let width = 1920
-    static let height = 1080
-    static let byteCount = width * height * 2
+enum DisplayPacingMode: String, Sendable {
+    case directLowLatency
+    case displayLinkEfficiency
+    case displayLinkLowLatency
 
-    private let lock = NSLock()
-    private var pending = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 64)
-    private var receivedAt: CFTimeInterval?
-    private var drawQueued = false
-    private var drawHandler: (@MainActor @Sendable () -> Void)?
+    static let defaultsKey = "DisplayPacingMode"
 
-    func setDrawHandler(_ handler: @escaping @MainActor @Sendable () -> Void) {
-        lock.lock()
-        drawHandler = handler
-        lock.unlock()
-    }
-
-    deinit { pending.deallocate() }
-
-    func readFrames(from input: FileHandle) throws {
-        var writing = UnsafeMutableRawPointer.allocate(byteCount: Self.byteCount, alignment: 64)
-        defer { writing.deallocate() }
-        let fd = input.fileDescriptor
-        var offset = 0
-        while true {
-            let count = Darwin.read(fd, writing.advanced(by: offset),
-                                    Self.byteCount - offset)
-            if count == 0 { return }
-            if count < 0 {
-                if errno == EINTR { continue }
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-            offset += count
-            if offset == Self.byteCount {
-                lock.lock()
-                swap(&pending, &writing)
-                receivedAt = CACurrentMediaTime()
-                let schedule = !drawQueued && drawHandler != nil
-                if schedule { drawQueued = true }
-                lock.unlock()
-                if schedule {
-                    DispatchQueue.main.async { [weak self] in self?.requestDraw() }
-                }
-                offset = 0
-            }
+    var maximumDrawableCount: Int {
+        switch self {
+        case .directLowLatency: return 2
+        case .displayLinkEfficiency, .displayLinkLowLatency: return 3
         }
     }
 
-    @MainActor
-    private func requestDraw() {
-        lock.lock()
-        drawQueued = false
-        let handler = drawHandler
-        lock.unlock()
-        handler?()
+    func displaySyncEnabled(isFullscreen: Bool) -> Bool {
+        switch self {
+        case .directLowLatency: return isFullscreen
+        case .displayLinkEfficiency, .displayLinkLowLatency: return true
+        }
     }
 
-    func upload(to texture: MTLTexture) -> CFTimeInterval? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let receivedAt else { return nil }
-        texture.replace(region: MTLRegionMake2D(0, 0, texture.width, texture.height),
-                        mipmapLevel: 0, withBytes: pending, bytesPerRow: Self.width * 2)
-        self.receivedAt = nil
-        return receivedAt
+    var preferredFrameLatency: Float {
+        switch self {
+        case .directLowLatency, .displayLinkLowLatency: return 1
+        case .displayLinkEfficiency: return 2
+        }
+    }
+
+    func frameRateRange(screenMaxFPS: Int) -> CAFrameRateRange {
+        switch self {
+        case .directLowLatency, .displayLinkEfficiency:
+            return CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
+        case .displayLinkLowLatency:
+            let peak = Float(max(60, screenMaxFPS))
+            return CAFrameRateRange(minimum: 60, maximum: peak, preferred: peak)
+        }
     }
 }
 
-final class VideoRenderer: NSObject, MTKViewDelegate {
-    private let frames: LatestVideoFrame
+final class LatestFrameMailbox: @unchecked Sendable {
+    static let width = 1920
+    static let height = 1080
+
+    let pool: CVPixelBufferPool
+
+    private struct State: @unchecked Sendable {
+        var pending: (buffer: CVPixelBuffer, receivedAt: CFTimeInterval)?
+        var renderingActive = false
+        var droppedSinceReport: UInt64 = 0
+        var frameAvailableHandler: (@Sendable () -> Void)?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init() throws {
+        let poolAttributes: [CFString: Any] = [
+            kCVPixelBufferPoolMinimumBufferCountKey: 5
+        ]
+        let pixelBufferAttributes: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_422YpCbCr8_yuvs,
+            kCVPixelBufferWidthKey: Self.width,
+            kCVPixelBufferHeightKey: Self.height,
+            kCVPixelBufferBytesPerRowAlignmentKey: 64,
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]
+        ]
+        var createdPool: CVPixelBufferPool?
+        let status = CVPixelBufferPoolCreate(kCFAllocatorDefault,
+                                             poolAttributes as CFDictionary,
+                                             pixelBufferAttributes as CFDictionary,
+                                             &createdPool)
+        guard status == kCVReturnSuccess, let createdPool else {
+            throw ProbeFailure("No se pudo crear el pool IOSurface de vídeo (\(status)).")
+        }
+        self.pool = createdPool
+    }
+
+    var hasPendingFrame: Bool {
+        state.withLockUnchecked { $0.pending != nil }
+    }
+
+    func setFrameAvailableHandler(_ handler: (@Sendable () -> Void)?) {
+        state.withLockUnchecked { $0.frameAvailableHandler = handler }
+    }
+
+    func publish(_ buffer: CVPixelBuffer, receivedAt: CFTimeInterval) {
+        let (overwritten, handler): (CVPixelBuffer?, (@Sendable () -> Void)?) = state.withLockUnchecked { current in
+            let previous = current.pending?.buffer
+            if previous != nil && current.renderingActive {
+                current.droppedSinceReport &+= 1
+            }
+            current.pending = (buffer, receivedAt)
+            return (previous, current.renderingActive ? current.frameAvailableHandler : nil)
+        }
+        _ = overwritten
+        handler?()
+    }
+
+    func consumeLatest() -> (buffer: CVPixelBuffer, receivedAt: CFTimeInterval, droppedSinceLast: UInt64)? {
+        state.withLockUnchecked { current in
+            guard let item = current.pending else { return nil }
+            current.pending = nil
+            let dropped = current.droppedSinceReport
+            current.droppedSinceReport = 0
+            return (item.buffer, item.receivedAt, dropped)
+        }
+    }
+
+    func setRenderingActive(_ active: Bool) {
+        let discarded: CVPixelBuffer? = state.withLockUnchecked { current in
+            current.renderingActive = active
+            guard !active else { return nil }
+            let previous = current.pending?.buffer
+            current.pending = nil
+            current.droppedSinceReport = 0
+            return previous
+        }
+        _ = discarded
+    }
+
+    func clear() {
+        let discarded: CVPixelBuffer? = state.withLockUnchecked { current in
+            let previous = current.pending?.buffer
+            current.pending = nil
+            current.droppedSinceReport = 0
+            return previous
+        }
+        _ = discarded
+    }
+}
+
+final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendable {
+    private let mailbox: LatestFrameMailbox
+    private let metalLayer: CAMetalLayer
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
-    private let texture: MTLTexture
-    // Reuse the texture only after the previous GPU command finishes.
-    private let inFlight = DispatchSemaphore(value: 1)
-    private var pendingPresentation: CFTimeInterval?
+    private let textureCache: CVMetalTextureCache
     private let metrics = OSAllocatedUnfairLock(initialState: PresentationMetrics())
+    private var frameCounter: UInt64 = 0
+
+    // Accessed only on the dedicated render thread.
+    private var directActive = false
+    private var displayLink: CAMetalDisplayLink?
+    private var frameWakeSource: CFRunLoopSource?
+    private var keepAlivePort: Port?
+
+    private let stateLock = NSLock()
+    private var renderThread: Thread?
+    private var renderLoop: CFRunLoop?
+    private var directWakeEnabled = false
+    private var stopped = false
 
     private struct PresentationMetrics {
         var count = 0
         var first: CFTimeInterval = 0
         var total: CFTimeInterval = 0
         var worst: CFTimeInterval = 0
+        var dropped: UInt64 = 0
 
-        mutating func record(received: CFTimeInterval, presented: CFTimeInterval) -> String? {
+        mutating func record(received: CFTimeInterval, presented: CFTimeInterval, droppedSinceLast: UInt64) -> String? {
+            dropped &+= droppedSinceLast
             guard presented >= received else { return nil }
             if count == 0 { first = presented }
             let latency = (presented - received) * 1_000
@@ -96,77 +173,281 @@ final class VideoRenderer: NSObject, MTKViewDelegate {
             worst = max(worst, latency)
             guard count == 300 else { return nil }
             let fps = Double(count - 1) / max(presented - first, 0.001)
-            let line = String(format: "Vídeo: %.1f fps; recepción a presentación: media %.1f ms, máximo %.1f ms.",
-                              fps, total / Double(count), worst)
+            let line = String(
+                format: "Vídeo: %.1f fps; recepción a presentación: media %.1f ms, máximo %.1f ms; descartados buzón: %llu.",
+                fps, total / Double(count), worst, dropped
+            )
             self = Self()
             return line
         }
     }
 
-    init(view: MTKView, frames: LatestVideoFrame) throws {
-        guard let device = view.device, let queue = device.makeCommandQueue() else {
+    init(metalLayer: CAMetalLayer, mailbox: LatestFrameMailbox,
+         pacingMode: DisplayPacingMode, screenMaxFPS: Int) throws {
+        guard let device = metalLayer.device, let queue = device.makeCommandQueue() else {
             throw ProbeFailure("Metal no está disponible.")
         }
-        self.frames = frames
-        self.queue = queue
+        var cache: CVMetalTextureCache?
+        let cacheStatus = CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
+        guard cacheStatus == kCVReturnSuccess, let cache else {
+            throw ProbeFailure("No se pudo crear CVMetalTextureCache (\(cacheStatus)).")
+        }
+
         let library = try device.makeLibrary(source: Self.shader, options: nil)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "videoVertex")
         descriptor.fragmentFunction = library.makeFunction(name: "videoFragment")
-        descriptor.colorAttachments[0].pixelFormat = view.colorPixelFormat
-        pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
-        let textureDescriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm,
-                                                width: LatestVideoFrame.width / 2,
-                                                height: LatestVideoFrame.height, mipmapped: false)
-        textureDescriptor.storageMode = .shared
-        textureDescriptor.usage = .shaderRead
-        guard let texture = device.makeTexture(descriptor: textureDescriptor) else {
-            throw ProbeFailure("No se pudo reservar la textura de vídeo.")
-        }
-        self.texture = texture
+        descriptor.colorAttachments[0].pixelFormat = metalLayer.pixelFormat
+        let pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+
+        self.mailbox = mailbox
+        self.metalLayer = metalLayer
+        self.queue = queue
+        self.pipeline = pipeline
+        self.textureCache = cache
         super.init()
-    }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+        let ready = DispatchSemaphore(value: 0)
+        let thread = Thread { [weak self] in
+            guard let self else {
+                ready.signal()
+                return
+            }
+            let currentLoop = RunLoop.current
+            let cfLoop = currentLoop.getCFRunLoop()
+            let port = NSMachPort()
+            currentLoop.add(port, forMode: .common)
 
-    func draw(in view: MTKView) {
-        autoreleasepool { drawFrame(in: view) }
-    }
+            var wakeCtx = CFRunLoopSourceContext()
+            wakeCtx.version = 0
+            wakeCtx.info = Unmanaged.passUnretained(self).toOpaque()
+            wakeCtx.perform = { info in
+                guard let info else { return }
+                Unmanaged<VideoRenderer>.fromOpaque(info).takeUnretainedValue().renderDirectFrame()
+            }
+            let wakeSource = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &wakeCtx)
+            if let wakeSource {
+                CFRunLoopAddSource(cfLoop, wakeSource, .commonModes)
+            }
 
-    private func drawFrame(in view: MTKView) {
-        guard inFlight.wait(timeout: .now()) == .success else { return }
-        if let received = frames.upload(to: texture) {
-            pendingPresentation = received
+            self.frameWakeSource = wakeSource
+            self.keepAlivePort = port
+
+            self.stateLock.lock()
+            self.renderLoop = cfLoop
+            self.stateLock.unlock()
+
+            ready.signal()
+            CFRunLoopRun()
+
+            self.stateLock.lock()
+            self.renderLoop = nil
+            self.stateLock.unlock()
         }
-        guard let received = pendingPresentation, let pass = view.currentRenderPassDescriptor,
-              let drawable = view.currentDrawable, let buffer = queue.makeCommandBuffer() else {
-            inFlight.signal()
+        thread.name = "com.techgallo.recapture.metal-render"
+        thread.qualityOfService = .userInteractive
+        self.renderThread = thread
+        thread.start()
+        ready.wait()
+
+        mailbox.setFrameAvailableHandler { [weak self] in
+            self?.signalDirectWakeIfNeeded()
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    @MainActor
+    func configurePresentation(enabled: Bool, mode: DisplayPacingMode,
+                               screenMaxFPS: Int, isFullscreen: Bool) {
+        let targetDrawables = mode.maximumDrawableCount
+        if metalLayer.maximumDrawableCount != targetDrawables {
+            metalLayer.maximumDrawableCount = targetDrawables
+        }
+        let targetSync = mode.displaySyncEnabled(isFullscreen: isFullscreen)
+        if metalLayer.displaySyncEnabled != targetSync {
+            metalLayer.displaySyncEnabled = targetSync
+        }
+
+        let useDirect = enabled && (mode == .directLowLatency)
+        let useDisplayLink = enabled && (mode != .directLowLatency)
+        let range = mode.frameRateRange(screenMaxFPS: screenMaxFPS)
+        let latency = mode.preferredFrameLatency
+
+        stateLock.lock()
+        directWakeEnabled = useDirect && !stopped
+        stateLock.unlock()
+
+        mailbox.setRenderingActive(enabled)
+        performOnRenderLoop { [weak self] in
+            guard let self else { return }
+            self.directActive = useDirect
+            if useDisplayLink {
+                if self.displayLink == nil {
+                    let link = CAMetalDisplayLink(metalLayer: self.metalLayer)
+                    link.delegate = self
+                    link.add(to: .current, forMode: .common)
+                    self.displayLink = link
+                }
+                self.displayLink?.preferredFrameLatency = latency
+                self.displayLink?.preferredFrameRateRange = range
+                self.displayLink?.isPaused = false
+            } else {
+                if let link = self.displayLink {
+                    link.isPaused = true
+                    link.invalidate()
+                    self.displayLink = nil
+                }
+            }
+            if !enabled {
+                CVMetalTextureCacheFlush(self.textureCache, 0)
+            } else if useDirect && self.mailbox.hasPendingFrame {
+                self.renderDirectFrame()
+            }
+        }
+    }
+
+    func stop() {
+        stateLock.lock()
+        if stopped {
+            stateLock.unlock()
             return
         }
+        stopped = true
+        directWakeEnabled = false
+        let loop = renderLoop
+        stateLock.unlock()
+
+        mailbox.setFrameAvailableHandler(nil)
+        mailbox.setRenderingActive(false)
+        guard let loop else { return }
+
+        let finished = DispatchSemaphore(value: 0)
+        CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue) { [weak self] in
+            if let self {
+                self.directActive = false
+                self.displayLink?.isPaused = true
+                self.displayLink?.invalidate()
+                self.displayLink = nil
+                if let source = self.frameWakeSource {
+                    CFRunLoopRemoveSource(loop, source, .commonModes)
+                    CFRunLoopSourceInvalidate(source)
+                    self.frameWakeSource = nil
+                }
+                if let port = self.keepAlivePort {
+                    RunLoop.current.remove(port, forMode: .common)
+                    self.keepAlivePort = nil
+                }
+                CVMetalTextureCacheFlush(self.textureCache, 0)
+            }
+            CFRunLoopStop(CFRunLoopGetCurrent())
+            finished.signal()
+        }
+        CFRunLoopWakeUp(loop)
+        _ = finished.wait(timeout: .now() + 1.0)
+    }
+
+    private func signalDirectWakeIfNeeded() {
+        stateLock.lock()
+        let shouldWake = directWakeEnabled && !stopped
+        let loop = renderLoop
+        let source = frameWakeSource
+        stateLock.unlock()
+        guard shouldWake, let loop, let source else { return }
+        CFRunLoopSourceSignal(source)
+        CFRunLoopWakeUp(loop)
+    }
+
+    private func performOnRenderLoop(_ body: @escaping @Sendable () -> Void) {
+        stateLock.lock()
+        let loop = stopped ? nil : renderLoop
+        stateLock.unlock()
+        guard let loop else { return }
+        CFRunLoopPerformBlock(loop, CFRunLoopMode.commonModes.rawValue, body)
+        CFRunLoopWakeUp(loop)
+    }
+
+    private func renderDirectFrame() {
+        autoreleasepool {
+            guard directActive, mailbox.hasPendingFrame else { return }
+            guard let drawable = metalLayer.nextDrawable() else { return }
+            guard let item = mailbox.consumeLatest() else { return }
+            encodeAndPresent(item: item, drawable: drawable)
+        }
+    }
+
+    func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
+        autoreleasepool {
+            guard !directActive, let item = mailbox.consumeLatest() else { return }
+            encodeAndPresent(item: item, drawable: update.drawable)
+        }
+    }
+
+    private func encodeAndPresent(
+        item: (buffer: CVPixelBuffer, receivedAt: CFTimeInterval, droppedSinceLast: UInt64),
+        drawable: CAMetalDrawable
+    ) {
+        var cvTexture: CVMetalTexture?
+        let mapStatus = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault,
+            textureCache,
+            item.buffer,
+            nil,
+            .gbgr422,
+            LatestFrameMailbox.width,
+            LatestFrameMailbox.height,
+            0,
+            &cvTexture
+        )
+        guard mapStatus == kCVReturnSuccess, let cvTexture,
+              let sourceTexture = CVMetalTextureGetTexture(cvTexture) else {
+            return
+        }
+
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = drawable.texture
         // Every pixel is written by the full-screen triangle.
         pass.colorAttachments[0].loadAction = .dontCare
-        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else {
-            inFlight.signal()
+        pass.colorAttachments[0].storeAction = .store
+
+        guard let commandBuffer = queue.makeCommandBuffer(),
+              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else {
             return
         }
-        pendingPresentation = nil
+
         encoder.setRenderPipelineState(pipeline)
-        encoder.setFragmentTexture(texture, index: 0)
+        encoder.setFragmentTexture(sourceTexture, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
 
-        let semaphore = inFlight
+        let retainedBuffer = item.buffer
+        let retainedTexture = cvTexture
+        commandBuffer.addCompletedHandler { _ in
+            _ = (retainedBuffer, retainedTexture)
+        }
+
         let statistics = metrics
-        drawable.addPresentedHandler { drawable in
-            let line = statistics.withLock { $0.record(received: received, presented: drawable.presentedTime) }
+        let received = item.receivedAt
+        let dropped = item.droppedSinceLast
+        drawable.addPresentedHandler { presented in
+            let line = statistics.withLock {
+                $0.record(received: received, presented: presented.presentedTime, droppedSinceLast: dropped)
+            }
             if let line {
                 Logger(subsystem: "com.techgallo.recapture.viewer", category: "video")
                     .notice("\(line, privacy: .public)")
             }
         }
-        buffer.addCompletedHandler { _ in semaphore.signal() }
-        buffer.present(drawable)
-        buffer.commit()
+
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
+
+        frameCounter &+= 1
+        if frameCounter.isMultiple(of: 60) {
+            CVMetalTextureCacheFlush(textureCache, 0)
+        }
     }
 
     private static let shader = """
@@ -183,31 +464,31 @@ final class VideoRenderer: NSObject, MTKViewDelegate {
         return {float4(uv.x * 2 - 1, 1 - uv.y * 2, 0, 1), uv};
     }
 
-    float sampleLuma(texture2d<float> packed, uint x, uint y) {
-        float4 pair = packed.read(uint2(x / 2, y));
-        return (x & 1) ? pair.z : pair.x;
+    float sampleLuma(texture2d<float> yuy2, uint x, uint y) {
+        constexpr sampler lumaSampler(coord::pixel, address::clamp_to_edge, filter::nearest);
+        return yuy2.sample(lumaSampler, float2(float(x) + 0.5, float(y) + 0.5)).g;
     }
 
     fragment float4 videoFragment(VideoVertex input [[stage_in]],
-                                   texture2d<float> packed [[texture(0)]]) {
-        uint width = packed.get_width() * 2;
-        uint height = packed.get_height();
+                                   texture2d<float> yuy2 [[texture(0)]]) {
+        uint width = yuy2.get_width();
+        uint height = yuy2.get_height();
         uint x = min(uint(input.uv.x * width), width - 1);
         uint y = min(uint(input.uv.y * height), height - 1);
-        float center = sampleLuma(packed, x, y);
-        float neighbors = (sampleLuma(packed, max(x, 1u) - 1u, y)
-                           + sampleLuma(packed, min(x + 1u, width - 1u), y)
-                           + sampleLuma(packed, x, max(y, 1u) - 1u)
-                           + sampleLuma(packed, x, min(y + 1u, height - 1u))) * 0.25;
+        float center = sampleLuma(yuy2, x, y);
+        float neighbors = (sampleLuma(yuy2, max(x, 1u) - 1u, y)
+                           + sampleLuma(yuy2, min(x + 1u, width - 1u), y)
+                           + sampleLuma(yuy2, x, max(y, 1u) - 1u)
+                           + sampleLuma(yuy2, x, min(y + 1u, height - 1u))) * 0.25;
         // Restore mild edge contrast without amplifying large transitions.
         float detail = clamp((center - neighbors) * 0.18, -3.0 / 255.0, 3.0 / 255.0);
-        constexpr sampler chromaFilter(coord::normalized, address::clamp_to_edge, filter::linear);
-        float4 interpolated = packed.sample(chromaFilter, input.uv);
+        constexpr sampler chromaSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        float4 interpolated = yuy2.sample(chromaSampler, input.uv);
         float luma = saturate(((center + detail) * 255.0 - 16.0) / 219.0);
         // Lift the SDR midtones for the preview while preserving black and white.
         luma += 0.28 * luma * (1.0 - luma);
-        float cb = (interpolated.y * 255.0 - 128.0) / 224.0;
-        float cr = (interpolated.w * 255.0 - 128.0) / 224.0;
+        float cb = (interpolated.b * 255.0 - 128.0) / 224.0;
+        float cr = (interpolated.r * 255.0 - 128.0) / 224.0;
         return float4(saturate(float3(luma + 1.5748 * cr,
                                       luma - 0.1873 * cb - 0.4681 * cr,
                                       luma + 1.8556 * cb)), 1);

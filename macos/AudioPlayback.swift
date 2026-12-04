@@ -116,28 +116,12 @@ final class AudioPlayback: @unchecked Sendable {
         mixer.outputVolume = active ? volume : 0
     }
 
-    func readPackets(from input: FileHandle) throws {
-        let fd = input.fileDescriptor
-        let packet = UnsafeMutableRawPointer.allocate(byteCount: Self.bytesPerPacket, alignment: 16)
-        defer { packet.deallocate() }
-        var offset = 0
-        while true {
-            let count = Darwin.read(fd, packet.advanced(by: offset), Self.bytesPerPacket - offset)
-            if count == 0 { return }
-            if count < 0 {
-                if errno == EINTR { continue }
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    func enqueuePCM(_ bytes: UnsafeRawPointer, count: Int) {
+        autoreleasepool {
+            buffer.withLockUnchecked {
+                $0.append(UnsafeRawBufferPointer(start: bytes, count: count))
             }
-            offset += count
-            if offset == Self.bytesPerPacket {
-                autoreleasepool {
-                    buffer.withLockUnchecked {
-                        $0.append(UnsafeRawBufferPointer(start: packet, count: Self.bytesPerPacket))
-                    }
-                    reportProgress()
-                }
-                offset = 0
-            }
+            reportProgress()
         }
     }
 

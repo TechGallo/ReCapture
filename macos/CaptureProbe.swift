@@ -1,21 +1,42 @@
 import AppKit
-import MetalKit
+import CoreVideo
+import Metal
 import OSLog
+import QuartzCore
 
 struct ProbeFailure: LocalizedError {
     let errorDescription: String?
     init(_ message: String) { errorDescription = message }
 }
 
+#if VIEWER
+private final class StreamCallbackContext: @unchecked Sendable {
+    let mailbox: LatestFrameMailbox
+    let audio: AudioPlayback?
+    let report: @Sendable (String) -> Void
+    let started: CFTimeInterval
+
+    init(mailbox: LatestFrameMailbox, audio: AudioPlayback?, report: @escaping @Sendable (String) -> Void) {
+        self.mailbox = mailbox
+        self.audio = audio
+        self.report = report
+        self.started = ProcessInfo.processInfo.systemUptime
+    }
+}
+#endif
+
 final class CaptureProbe: Operation, @unchecked Sendable {
     private let report: @Sendable (String) -> Void
     private let seconds: Int
-    private let video: LatestVideoFrame?
+    private let video: LatestFrameMailbox?
     private let audio: AudioPlayback?
     private let lock = NSLock()
     private var processes: [Process] = []
+    #if VIEWER
+    private var streamSession: OpaquePointer?
+    #endif
 
-    init(seconds: Int, video: LatestVideoFrame? = nil, audio: AudioPlayback? = nil, report: @escaping @Sendable (String) -> Void) {
+    init(seconds: Int, video: LatestFrameMailbox? = nil, audio: AudioPlayback? = nil, report: @escaping @Sendable (String) -> Void) {
         self.seconds = seconds
         self.video = video
         self.audio = audio
@@ -29,6 +50,11 @@ final class CaptureProbe: Operation, @unchecked Sendable {
         for process in processes where process.isRunning {
             process.terminate()
         }
+        #if VIEWER
+        if let session = streamSession {
+            hd60s_stream_stop(session)
+        }
+        #endif
     }
 
     private func launch(_ process: Process) throws {
@@ -46,6 +72,73 @@ final class CaptureProbe: Operation, @unchecked Sendable {
             if !isCancelled { report(error.localizedDescription) }
         }
     }
+
+    #if VIEWER
+    private func runViewerStream(mailbox: LatestFrameMailbox) throws {
+        let ctx = StreamCallbackContext(mailbox: mailbox, audio: audio, report: report)
+        var callbacks = HD60SStreamCallbacks()
+        callbacks.context = Unmanaged.passUnretained(ctx).toOpaque()
+        callbacks.onVideoFrame = { rawCtx, pixelBuffer in
+            guard let rawCtx else { return }
+            let context = Unmanaged<StreamCallbackContext>.fromOpaque(rawCtx).takeUnretainedValue()
+            context.mailbox.publish(pixelBuffer, receivedAt: CACurrentMediaTime())
+        }
+        callbacks.onAudioPCM = { rawCtx, bytes, byteCount in
+            guard let rawCtx else { return }
+            let context = Unmanaged<StreamCallbackContext>.fromOpaque(rawCtx).takeUnretainedValue()
+            context.audio?.enqueuePCM(bytes, count: byteCount)
+        }
+        callbacks.onStatus = { rawCtx, cStatus in
+            guard let rawCtx else { return }
+            let context = Unmanaged<StreamCallbackContext>.fromOpaque(rawCtx).takeUnretainedValue()
+            let status = String(cString: cStatus)
+            let headline: String
+            switch status {
+            case "locked": headline = "Señal HDMI activa"
+            case "unlocked": headline = "Sin señal HDMI"
+            case "missing": headline = "Capturadora no encontrada"
+            case "busy": headline = "Capturadora ocupada"
+            case "unknown": headline = "Estado HDMI no disponible"
+            default: return
+            }
+            let elapsed = ProcessInfo.processInfo.systemUptime - context.started
+            context.report("\(headline) (\(String(format: "%.1f", elapsed)) s).")
+        }
+
+        guard let session = hd60s_stream_create(mailbox.pool, callbacks) else {
+            throw ProbeFailure("No se pudo iniciar la sesión de captura.")
+        }
+
+        lock.lock()
+        if isCancelled {
+            lock.unlock()
+            hd60s_stream_destroy(session)
+            throw CancellationError()
+        }
+        streamSession = session
+        lock.unlock()
+
+        defer {
+            lock.lock()
+            streamSession = nil
+            lock.unlock()
+            hd60s_stream_destroy(session)
+        }
+
+        let result = hd60s_stream_run(session)
+        guard !isCancelled else { return }
+        switch result {
+        case HD60S_STREAM_MISSING:
+            throw ProbeFailure("Capturadora no encontrada.")
+        case HD60S_STREAM_BUSY:
+            throw ProbeFailure("Capturadora ocupada.")
+        case HD60S_STREAM_ERROR:
+            throw ProbeFailure("No se recibió vídeo y audio de la HD60 S.")
+        default:
+            break
+        }
+    }
+    #endif
 
     private func capture() throws {
         guard let resources = Bundle.main.resourceURL else {
@@ -104,6 +197,14 @@ final class CaptureProbe: Operation, @unchecked Sendable {
             throw ProbeFailure(failureMessage(output) + "\n\n" + output)
         }
 
+        #if VIEWER
+        if let video {
+            report("Abriendo el vídeo…")
+            try runViewerStream(mailbox: video)
+            return
+        }
+        #endif
+
         report(seconds == 0 ? "Abriendo el vídeo…" : "Capturando vídeo y audio durante \(seconds) s…")
         let raw = Pipe()
         let stream = Process()
@@ -116,68 +217,10 @@ final class CaptureProbe: Operation, @unchecked Sendable {
 
         let demux = Process()
         demux.executableURL = tools.appendingPathComponent("demux")
-        let decoded = Pipe()
-        let pcmPath = scratch.appendingPathComponent("audio.pcm").path
-        var pcmAnchor: Int32 = -1
-        var pcmReader: FileHandle?
-        defer { if pcmAnchor >= 0 { close(pcmAnchor) } }
-        if audio != nil {
-            guard mkfifo(pcmPath, 0o600) == 0 else {
-                throw ProbeFailure("No se pudo crear la tubería de audio.")
-            }
-            // Keep a writer open until demux exits so startup cannot produce EOF.
-            pcmAnchor = open(pcmPath, O_RDWR | O_CLOEXEC)
-            guard pcmAnchor >= 0 else {
-                throw ProbeFailure("No se pudo preparar la tubería de audio.")
-            }
-            let input = open(pcmPath, O_RDONLY | O_CLOEXEC)
-            guard input >= 0 else {
-                throw ProbeFailure("No se pudo abrir la tubería de audio.")
-            }
-            pcmReader = FileHandle(fileDescriptor: input, closeOnDealloc: true)
-        }
-        demux.arguments = ["--video", video == nil ? "/dev/null" : "-",
-                           "--audio", audio == nil ? "/dev/null" : pcmPath]
-        if audio != nil { demux.arguments?.append("--live-pcm") }
-        if video != nil {
-            demux.arguments?.append("--latest-video")
-            demux.standardOutput = decoded
-        }
+        demux.arguments = ["--video", "/dev/null", "--audio", "/dev/null"]
         demux.standardInput = raw
         demux.standardError = log
         try launch(demux)
-        let reader = DispatchGroup()
-        if let video {
-            reader.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                defer { reader.leave() }
-                do {
-                    try video.readFrames(from: decoded.fileHandleForReading)
-                } catch {
-                    Logger(subsystem: "com.techgallo.recapture.viewer", category: "video")
-                        .error("Se interrumpió la lectura de vídeo.")
-                }
-            }
-        }
-        if let pcmReader, let audio {
-            reader.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                defer { reader.leave() }
-                do {
-                    try audio.readPackets(from: pcmReader)
-                } catch {
-                    Logger(subsystem: "com.techgallo.recapture.viewer", category: "audio")
-                        .error("Se interrumpió la lectura de audio.")
-                }
-            }
-        }
-        defer {
-            if pcmAnchor >= 0 {
-                close(pcmAnchor)
-                pcmAnchor = -1
-            }
-            reader.wait()
-        }
         do {
             try launch(stream)
         } catch {
@@ -230,8 +273,22 @@ final class CaptureProbe: Operation, @unchecked Sendable {
 }
 
 #if VIEWER
-final class ViewerVideoView: MTKView {
+final class ViewerVideoView: NSView {
     var toggleFullscreen: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func makeBackingLayer() -> CALayer {
+        CAMetalLayer()
+    }
 
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 { toggleFullscreen?() }
@@ -268,7 +325,7 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let retry = NSButton()
     private var quitting = false
 #if VIEWER
-    private let frames = LatestVideoFrame()
+    private var mailbox: LatestFrameMailbox?
     private var renderer: VideoRenderer?
     private var audio: AudioPlayback?
     private weak var volumeControls: NSVisualEffectView?
@@ -277,8 +334,15 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var playbackActivity: NSObjectProtocol?
     private var retryTask: Task<Void, Never>?
     private var escapeMonitor: Any?
-    private weak var videoView: MTKView?
+    private weak var videoView: ViewerVideoView?
     private var transitioningFullscreen = false
+    private var signalActive = false
+    private var pacingMode: DisplayPacingMode = UserDefaults.standard
+        .string(forKey: DisplayPacingMode.defaultsKey)
+        .flatMap(DisplayPacingMode.init(rawValue:)) ?? .directLowLatency
+    private weak var directLowLatencyMenuItem: NSMenuItem?
+    private weak var efficiencyMenuItem: NSMenuItem?
+    private weak var lowLatencyMenuItem: NSMenuItem?
     private let status = NSTextField(labelWithString: "Inicializando la HD60 S…")
 #endif
 
@@ -287,7 +351,7 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.title = "ReCapture"
         window.delegate = self
         window.collectionBehavior.insert(.fullScreenPrimary)
-        let view = ViewerVideoView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+        let view = ViewerVideoView(frame: .zero)
         videoView = view
         view.toggleFullscreen = { [weak self] in self?.toggleFullscreen() }
         escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -296,35 +360,42 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if !event.isARepeat { self.toggleFullscreen() }
             return nil
         }
-        view.clearColor = MTLClearColorMake(0, 0, 0, 1)
-        view.isPaused = true
-        view.enableSetNeedsDisplay = false
-        if let layer = view.layer as? CAMetalLayer {
-            // The shader outputs SDR RGB with Rec. 709 primaries. Declare the
-            // display-referred encoding so ColorSync can match the monitor.
-            layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
-            // Give the compositor a spare drawable while keeping one GPU
-            // submission and the newest captured frame in the viewer.
-            layer.maximumDrawableCount = 3
-            layer.minificationFilter = .linear
-            layer.magnificationFilter = .linear
+
+        guard let metalLayer = view.layer as? CAMetalLayer else {
+            window.contentView = NSTextField(labelWithString: "No se pudo inicializar CAMetalLayer.")
+            window.makeKeyAndOrderFront(nil)
+            return
         }
-        frames.setDrawHandler { [weak self, weak view] in
-            guard let self, let view, !self.transitioningFullscreen, !view.isHidden,
-                  !self.window.isMiniaturized, self.window.occlusionState.contains(.visible) else { return }
-            self.setPlaybackAwake(true)
-            view.draw()
-        }
-        view.autoResizeDrawable = false
-        view.drawableSize = CGSize(width: LatestVideoFrame.width, height: LatestVideoFrame.height)
+        metalLayer.device = MTLCreateSystemDefaultDevice()
+        metalLayer.pixelFormat = .bgra8Unorm
+        metalLayer.framebufferOnly = true
+        // The shader outputs SDR RGB with Rec. 709 primaries. Declare the
+        // display-referred encoding so ColorSync can match the monitor.
+        metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        // Double buffering + non-transactional presentation bounds queued GPU latency.
+        metalLayer.maximumDrawableCount = pacingMode.maximumDrawableCount
+        metalLayer.presentsWithTransaction = false
+        metalLayer.displaySyncEnabled = pacingMode.displaySyncEnabled(isFullscreen: false)
+        metalLayer.drawableSize = CGSize(width: LatestFrameMailbox.width, height: LatestFrameMailbox.height)
+        metalLayer.minificationFilter = .linear
+        metalLayer.magnificationFilter = .linear
+        metalLayer.backgroundColor = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+
         do {
-            renderer = try VideoRenderer(view: view, frames: frames)
+            let createdMailbox = try LatestFrameMailbox()
+            self.mailbox = createdMailbox
+            renderer = try VideoRenderer(
+                metalLayer: metalLayer,
+                mailbox: createdMailbox,
+                pacingMode: pacingMode,
+                screenMaxFPS: currentScreenMaxFPS()
+            )
         } catch {
             window.contentView = NSTextField(labelWithString: error.localizedDescription)
             window.makeKeyAndOrderFront(nil)
             return
         }
-        view.delegate = renderer
+
         do {
             audio = try AudioPlayback()
         } catch {
@@ -442,10 +513,45 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                           action: #selector(toggleFullscreen), keyEquivalent: "f")
         fullscreen.keyEquivalentModifierMask = [.control]
         fullscreen.target = self
+        viewMenu.addItem(.separator())
+        let directItem = viewMenu.addItem(withTitle: "Presentación: Baja latencia directa",
+                                          action: #selector(selectDirectLowLatencyPacing), keyEquivalent: "")
+        directItem.target = self
+        directLowLatencyMenuItem = directItem
+        let efficiencyItem = viewMenu.addItem(withTitle: "Presentación: ProMotion Eficiencia (60 Hz)",
+                                              action: #selector(selectEfficiencyPacing), keyEquivalent: "")
+        efficiencyItem.target = self
+        efficiencyMenuItem = efficiencyItem
+        let lowLatencyItem = viewMenu.addItem(withTitle: "Presentación: ProMotion Latencia mínima (120 Hz)",
+                                              action: #selector(selectLowLatencyPacing), keyEquivalent: "")
+        lowLatencyItem.target = self
+        lowLatencyMenuItem = lowLatencyItem
+        updatePacingMenuState()
         viewItem.submenu = viewMenu
         menu.addItem(viewItem)
         NSApp.mainMenu = menu
     }
+
+    private func currentScreenMaxFPS() -> Int {
+        window.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 60
+    }
+
+    private func updatePacingMenuState() {
+        directLowLatencyMenuItem?.state = pacingMode == .directLowLatency ? .on : .off
+        efficiencyMenuItem?.state = pacingMode == .displayLinkEfficiency ? .on : .off
+        lowLatencyMenuItem?.state = pacingMode == .displayLinkLowLatency ? .on : .off
+    }
+
+    private func setPacingMode(_ mode: DisplayPacingMode) {
+        pacingMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: DisplayPacingMode.defaultsKey)
+        updatePacingMenuState()
+        updateRenderState()
+    }
+
+    @objc private func selectDirectLowLatencyPacing() { setPacingMode(.directLowLatency) }
+    @objc private func selectEfficiencyPacing() { setPacingMode(.displayLinkEfficiency) }
+    @objc private func selectLowLatencyPacing() { setPacingMode(.displayLinkLowLatency) }
 
     @objc private func toggleFullscreen() {
         guard !transitioningFullscreen else { return }
@@ -458,21 +564,45 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowDidExitFullScreen(_ notification: Notification) { endFullscreenTransition() }
     func windowDidFailToEnterFullScreen(_ window: NSWindow) { endFullscreenTransition() }
     func windowDidFailToExitFullScreen(_ window: NSWindow) { endFullscreenTransition() }
+    func windowDidChangeOcclusionState(_ notification: Notification) { updateRenderState() }
+    func windowDidMiniaturize(_ notification: Notification) { updateRenderState() }
+    func windowDidDeminiaturize(_ notification: Notification) { updateRenderState() }
+    func windowDidChangeScreen(_ notification: Notification) {
+        updateRenderState()
+    }
 
     private func beginFullscreenTransition() {
         restoreCursor()
         transitioningFullscreen = true
+        updateRenderState()
     }
 
     private func endFullscreenTransition() {
         transitioningFullscreen = false
+        updateRenderState()
+    }
+
+    private func updateRenderState() {
+        let shouldRender = signalActive
+            && !transitioningFullscreen
+            && !(videoView?.isHidden ?? true)
+            && !window.isMiniaturized
+            && window.occlusionState.contains(.visible)
+        renderer?.configurePresentation(
+            enabled: shouldRender,
+            mode: pacingMode,
+            screenMaxFPS: currentScreenMaxFPS(),
+            isFullscreen: window.styleMask.contains(.fullScreen)
+        )
+        setPlaybackAwake(shouldRender)
     }
 
     private func setViewerSignal(_ visible: Bool) {
+        signalActive = visible
         status.isHidden = visible
         videoView?.isHidden = !visible
         audio?.setSignalActive(visible)
-        if !visible { setPlaybackAwake(false) }
+        updateRenderState()
     }
 
     private func setPlaybackAwake(_ awake: Bool) {
@@ -571,11 +701,11 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         output.string = "Inicializando la HD60 S…"
 #if VIEWER
         setViewerSignal(false)
-        let video: LatestVideoFrame? = frames
+        let video: LatestFrameMailbox? = mailbox
         let duration = 0
         let playback = audio
 #else
-        let video: LatestVideoFrame? = nil
+        let video: LatestFrameMailbox? = nil
         let playback: AudioPlayback? = nil
         let arguments = ProcessInfo.processInfo.arguments
         let duration = min(max(arguments.dropFirst().first.flatMap(Int.init) ?? 4, 2), 120)
@@ -617,6 +747,7 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 #if VIEWER
         retryTask?.cancel()
         hideControlsTask?.cancel()
+        renderer?.stop()
         setPlaybackAwake(false)
         restoreCursor()
         if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
