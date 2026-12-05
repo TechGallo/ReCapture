@@ -11,8 +11,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <pthread.h>
 #include <unistd.h>
@@ -21,20 +23,46 @@ namespace {
 
 constexpr uint16_t kTargetMCU = 0x5066;
 constexpr uint16_t kTargetVideo = 0x509c;
+constexpr UInt16 kPIDGen2 = 0x0076;
 
-constexpr size_t kVideoWidth = 1920;
-constexpr size_t kVideoHeight = 1080;
-constexpr size_t kVideoLineBytes = kVideoWidth * 2;
+constexpr size_t kDefaultVideoWidth = 1920;
+constexpr size_t kDefaultVideoHeight = 1080;
+constexpr size_t kMinVideoWidth = 320;
+constexpr size_t kMaxVideoWidth = 2048;
+constexpr size_t kMinLineBytes = kMinVideoWidth * 2;
+constexpr size_t kMaxLineBytes = kMaxVideoWidth * 2;
+constexpr size_t kMinVideoHeight = 240;
+constexpr size_t kMaxVideoHeight = 1200;
 constexpr size_t kAudioChunkBytes = (48000 / 100) * 4; // 1920 B = 10 ms stereo s16le
 
 constexpr int kMicroframesPerTransfer = 64;
 constexpr int kTransfersInFlight = 8;
-constexpr size_t kResidualCapacity = 16384;
+constexpr size_t kResidualCapacity = 32768;
 constexpr int kMaxOpenAttempts = 5;
 constexpr useconds_t kOpenRetryDelayUs = 50000;
+constexpr int kLineMismatchThreshold = 3;
+constexpr int kWidthProbeStreak = 8;
+constexpr int kHeightConfirmStreak = 2;
+constexpr int kMaxAudioBlocksPerLine = 8;
+
+constexpr uint8_t kCscRgb[24] = {
+    0x07, 0x06, 0x02, 0xf7, 0x7e, 0x65,
+    0x79, 0xa0, 0x09, 0xfc, 0x7a, 0x96,
+    0x7f, 0x5b, 0x01, 0x02, 0x07, 0x06,
+    0x20, 0x00, 0x00, 0x00, 0x20, 0x00,
+};
+constexpr uint8_t kCscYcbcr[24] = {
+    0x0d, 0xc0, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x0d, 0xf6, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x0d, 0xc0,
+    0x20, 0x00, 0x00, 0x00, 0x20, 0x00,
+};
+constexpr uint8_t kCscModeRgb = 0x40;
+constexpr uint8_t kCscModeYcbcr = 0x62;
 
 enum class ParseState {
     Sync,
+    ProbeWidth,
     Mark,
     Video,
 };
@@ -49,10 +77,13 @@ struct IsoTransfer {
 
 struct HD60SStreamSession {
     CVPixelBufferPoolRef pool = nullptr;
+    size_t poolWidth = 0;
+    size_t poolHeight = 0;
     HD60SStreamCallbacks callbacks{};
 
     IOUSBDeviceInterface500** dev = nullptr;
     IOUSBInterfaceInterface500** iface = nullptr;
+    UInt16 productId = 0;
     UInt8 pipe = 0;
     UInt32 reqSize = 0;
     UInt64 busFrame = 0;
@@ -68,6 +99,7 @@ struct HD60SStreamSession {
     std::atomic<bool> stopping{false};
     std::atomic<bool> deviceMissing{false};
     std::atomic<bool> pollActive{false};
+    std::atomic<uint8_t> aviAspectCode{0}; // 0: square/auto, 1: 4:3, 2: 16:9
     std::atomic<int> inFlight{0};
     pthread_t hdmiThread{};
     bool hdmiThreadStarted = false;
@@ -81,6 +113,22 @@ struct HD60SStreamSession {
     bool pbLocked = false;
     uint8_t* pbBase = nullptr;
     size_t pbStride = 0;
+
+    size_t currentWidth = kDefaultVideoWidth;
+    size_t currentHeight = kDefaultVideoHeight;
+    size_t currentLineBytes = kDefaultVideoWidth * 2;
+    int lineMismatchCount = 0;
+    size_t probeLineBytes = 0;
+    int probeLineStreak = 0;
+    bool awaitingHeightLock = false;
+    size_t heightCand = 0;
+    int heightCandStreak = 0;
+
+    uint64_t fpsWindowStart = 0;
+    int fpsWindowFrames = 0;
+    double reportedFPS = 60.0;
+    double fpsCand = 0.0;
+    int fpsCandStreak = 0;
 
     uint8_t audioBuf[kAudioChunkBytes]{};
     size_t audioGot = 0;
@@ -143,6 +191,13 @@ int vidRead(HD60SStreamSession* s, uint8_t page, uint8_t reg) {
     uint8_t v = 0;
     if (ctlTransfer(s, 0xC0, kTargetMCU, 0, &v, 1, true) != kIOReturnSuccess) return -1;
     return v;
+}
+
+IOReturn vidWrite(HD60SStreamSession* s, uint8_t page, uint8_t reg, uint8_t val) {
+    if (s->stopping.load() || !s->pollActive.load()) return kIOReturnAborted;
+    if (vidPage(s, page) != kIOReturnSuccess) return kIOReturnError;
+    uint8_t p[2] = {reg, val};
+    return ctlTransfer(s, 0xC0, kTargetVideo, 0, p, 2, false);
 }
 
 void releaseDevice(HD60SStreamSession* s) {
@@ -219,6 +274,7 @@ HD60SStreamResult openDeviceExclusive(HD60SStreamSession* s) {
                     (*d)->GetDeviceVendor(d, &v);
                     (*d)->GetDeviceProduct(d, &p);
                     if (isHD60S(v, p)) {
+                        s->productId = p;
                         candidate = d;
                         IOObjectRelease(service);
                         break;
@@ -367,6 +423,36 @@ void* reportHDMIThread(void* arg) {
             break;
         }
         const int state = avi < 0 ? -1 : ((avi & 0x80) != 0 ? 1 : 0);
+        if (state == 1) {
+            const int pb2 = vidRead(s, 2, 0x49);
+            if (pb2 >= 0) {
+                s->aviAspectCode.store(static_cast<uint8_t>((pb2 >> 4) & 3), std::memory_order_relaxed);
+            }
+            // Safeguard: only re-sync video front-end CSC registers on Gen 1 (never Gen 2 PID 0x0076)
+            // while active and never emit Flash/EEPROM writes.
+            if (s->productId != kPIDGen2 && s->pollActive.load() && !s->stopping.load()) {
+                const int cs = (avi >> 5) & 3;
+                if (cs == 0 || cs == 1 || cs == 2) {
+                    const bool wantRgb = (cs == 0);
+                    const uint8_t wantMode = wantRgb ? kCscModeRgb : kCscModeYcbcr;
+                    const int curMode = vidRead(s, 0, 0x92);
+                    if (curMode >= 0 && curMode != wantMode && s->pollActive.load() && !s->stopping.load()) {
+                        const int ab = vidRead(s, 0, 0xab);
+                        if (ab >= 0 && s->pollActive.load() && !s->stopping.load()) {
+                            vidWrite(s, 0, 0xab, static_cast<uint8_t>(ab | 0x80));
+                            vidWrite(s, 0, 0x92, wantMode);
+                            const uint8_t* m = wantRgb ? kCscRgb : kCscYcbcr;
+                            for (int i = 0; i < 24 && s->pollActive.load() && !s->stopping.load(); ++i) {
+                                vidWrite(s, 0, static_cast<uint8_t>(0x93 + i), m[i]);
+                            }
+                            vidWrite(s, 0, 0xab, static_cast<uint8_t>(ab & 0x7f));
+                        }
+                    }
+                }
+            }
+        } else {
+            s->aviAspectCode.store(0, std::memory_order_relaxed);
+        }
         if (state != previous) {
             emitStatus(s, state == 1 ? "locked" : (state == 0 ? "unlocked" : "unknown"));
             previous = state;
@@ -380,12 +466,90 @@ void* reportHDMIThread(void* arg) {
 
 // ------------------------------------------------------------------ demuxer
 
-inline int isMark(const uint8_t* p, size_t avail) {
-    if (avail < 4) return -1;
-    if (p[0] != 0xff || p[1] != 0x00) return 0;
-    if (p[2] == 0x00 && (p[3] == 0x80 || p[3] == 0xab)) return 1;
-    if (p[2] == 0xff && p[3] == 0x02) return 1;
-    return 0;
+CVPixelBufferPoolRef createPixelBufferPool(size_t width, size_t height) {
+    int minBuffers = 5;
+    int pixelFormat = kCVPixelFormatType_422YpCbCr8_yuvs;
+    int w = static_cast<int>(width);
+    int h = static_cast<int>(height);
+    int align = 64;
+
+    CFNumberRef minBufNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &minBuffers);
+    const void* poolKeys[] = {kCVPixelBufferPoolMinimumBufferCountKey};
+    const void* poolVals[] = {minBufNum};
+    CFDictionaryRef poolAttrs = CFDictionaryCreate(
+        kCFAllocatorDefault, poolKeys, poolVals, 1,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+    CFNumberRef fmtNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &pixelFormat);
+    CFNumberRef wNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &w);
+    CFNumberRef hNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &h);
+    CFNumberRef alignNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &align);
+    CFDictionaryRef emptyDict = CFDictionaryCreate(
+        kCFAllocatorDefault, nullptr, nullptr, 0,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+    const void* pbKeys[] = {
+        kCVPixelBufferPixelFormatTypeKey,
+        kCVPixelBufferWidthKey,
+        kCVPixelBufferHeightKey,
+        kCVPixelBufferBytesPerRowAlignmentKey,
+        kCVPixelBufferMetalCompatibilityKey,
+        kCVPixelBufferIOSurfacePropertiesKey,
+    };
+    const void* pbVals[] = {
+        fmtNum,
+        wNum,
+        hNum,
+        alignNum,
+        kCFBooleanTrue,
+        emptyDict,
+    };
+    CFDictionaryRef pbAttrs = CFDictionaryCreate(
+        kCFAllocatorDefault, pbKeys, pbVals, 6,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+
+    CVPixelBufferPoolRef created = nullptr;
+    CVReturn status = CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttrs, pbAttrs, &created);
+
+    CFRelease(pbAttrs);
+    CFRelease(emptyDict);
+    CFRelease(alignNum);
+    CFRelease(hNum);
+    CFRelease(wNum);
+    CFRelease(fmtNum);
+    CFRelease(poolAttrs);
+    CFRelease(minBufNum);
+
+    if (status != kCVReturnSuccess) {
+        if (created) CFRelease(created);
+        return nullptr;
+    }
+    return created;
+}
+
+void resolveAspectRatio(const HD60SStreamSession* s, uint32_t* outW, uint32_t* outH) {
+    const uint8_t code = s->aviAspectCode.load(std::memory_order_relaxed);
+    if (code == 1) {
+        *outW = 4;
+        *outH = 3;
+    } else if (code == 2) {
+        *outW = 16;
+        *outH = 9;
+    } else {
+        *outW = static_cast<uint32_t>(s->currentWidth);
+        *outH = static_cast<uint32_t>(s->currentHeight);
+    }
+}
+
+void notifyFormatChanged(HD60SStreamSession* s, bool resolutionChanged) {
+    if (!s->callbacks.onVideoFormatChanged) return;
+    HD60SVideoFormat fmt{};
+    fmt.width = static_cast<uint32_t>(s->currentWidth);
+    fmt.height = static_cast<uint32_t>(s->currentHeight);
+    fmt.nominalFPS = s->reportedFPS;
+    resolveAspectRatio(s, &fmt.aspectWidth, &fmt.aspectHeight);
+    fmt.resolutionChanged = resolutionChanged;
+    s->callbacks.onVideoFormatChanged(s->callbacks.context, fmt);
 }
 
 void abortCurrentFrame(HD60SStreamSession* s) {
@@ -403,9 +567,133 @@ void abortCurrentFrame(HD60SStreamSession* s) {
     s->droppingFrame = false;
 }
 
+bool reconfigurePoolAndNotify(HD60SStreamSession* s, bool resolutionChanged) {
+    if (resolutionChanged) {
+        abortCurrentFrame(s);
+        if (s->pool) {
+            CVPixelBufferPoolFlush(s->pool, kCVPixelBufferPoolFlushExcessBuffers);
+            CVPixelBufferPoolRelease(s->pool);
+            s->pool = nullptr;
+        }
+        s->poolWidth = 0;
+        s->poolHeight = 0;
+        s->pool = createPixelBufferPool(s->currentWidth, s->currentHeight);
+        if (!s->pool) return false;
+        s->poolWidth = s->currentWidth;
+        s->poolHeight = s->currentHeight;
+    }
+    notifyFormatChanged(s, resolutionChanged);
+    return true;
+}
+
+double quantizeHDMIFrameRate(double rawFPS) {
+    static constexpr double kStandardRates[] = {24.0, 25.0, 30.0, 48.0, 50.0, 60.0};
+    for (double target : kStandardRates) {
+        if (std::abs(rawFPS - target) <= target * 0.015) {
+            return target;
+        }
+    }
+    return std::max(15.0, std::min(120.0, std::round(rawFPS)));
+}
+
+void updateFrameRateEstimate(HD60SStreamSession* s) {
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (s->fpsWindowStart == 0) {
+        s->fpsWindowStart = now;
+        s->fpsWindowFrames = 0;
+        return;
+    }
+    s->fpsWindowFrames++;
+    if (s->fpsWindowFrames < 16) return;
+
+    const double elapsedSec = static_cast<double>(now - s->fpsWindowStart) / 1e9;
+    s->fpsWindowStart = now;
+    s->fpsWindowFrames = 0;
+    if (elapsedSec <= 0.05) return;
+
+    const double quantized = quantizeHDMIFrameRate(16.0 / elapsedSec);
+    if (std::abs(quantized - s->reportedFPS) > 0.5) {
+        if (std::abs(quantized - s->fpsCand) < 0.5) {
+            s->fpsCandStreak++;
+        } else {
+            s->fpsCand = quantized;
+            s->fpsCandStreak = 1;
+        }
+        if (s->fpsCandStreak >= 2) {
+            s->reportedFPS = quantized;
+            s->fpsCand = 0.0;
+            s->fpsCandStreak = 0;
+            notifyFormatChanged(s, false);
+        }
+    } else {
+        s->fpsCand = 0.0;
+        s->fpsCandStreak = 0;
+    }
+}
+
+inline bool isActiveSav(uint8_t b) {
+    return b == 0x80 || b == 0xc7;
+}
+
+inline bool isBlankSav(uint8_t b) {
+    return b == 0xab || b == 0xec;
+}
+
+inline int isMark(const uint8_t* p, size_t avail) {
+    if (avail < 4) return -1;
+    if (p[0] != 0xff || p[1] != 0x00) return 0;
+    if (p[2] == 0x00 && (isActiveSav(p[3]) || isBlankSav(p[3]))) return 1;
+    if (p[2] == 0xff && p[3] == 0x02) return 1;
+    return 0;
+}
+
+void putAudio(HD60SStreamSession* s, const uint8_t* p) {
+    std::memcpy(s->audioBuf + s->audioGot, p, 8);
+    s->audioGot += 8;
+    if (s->audioGot == kAudioChunkBytes) {
+        if (s->callbacks.onAudioPCM) {
+            s->callbacks.onAudioPCM(s->callbacks.context, s->audioBuf, kAudioChunkBytes);
+        }
+        s->audioGot = 0;
+    }
+}
+
+// Validates a complete marker: ff 00 [ff 02 <8B audio> ff 00]* 00 {80|ab}.
+// Returns 1 if valid (setting outEnd and outBlanking), -1 if truncated, 0 if invalid.
+int validateFullMarker(const uint8_t* buf,
+                       size_t pos,
+                       size_t have,
+                       size_t* outEnd,
+                       bool* outBlanking,
+                       bool emitAudio,
+                       HD60SStreamSession* s) {
+    if (have - pos < 4) return -1;
+    if (buf[pos] != 0xff || buf[pos + 1] != 0x00) return 0;
+    size_t r = pos + 2;
+    int audioBlocks = 0;
+    while (true) {
+        if (have - r < 2) return -1;
+        if (buf[r] != 0xff || buf[r + 1] != 0x02) break;
+        if (++audioBlocks > kMaxAudioBlocksPerLine) return 0;
+        if (have - r < 12) return -1;
+        if (buf[r + 10] != 0xff || buf[r + 11] != 0x00) return 0;
+        r += 12;
+    }
+    if (have - r < 2) return -1;
+    if (buf[r] != 0x00 || (!isActiveSav(buf[r + 1]) && !isBlankSav(buf[r + 1]))) return 0;
+    if (emitAudio && s) {
+        for (size_t a = pos + 2; a < r; a += 12) {
+            putAudio(s, buf + a + 2);
+        }
+    }
+    if (outBlanking) *outBlanking = isBlankSav(buf[r + 1]);
+    if (outEnd) *outEnd = r + 2;
+    return 1;
+}
+
 void beginFrame(HD60SStreamSession* s) {
     abortCurrentFrame(s);
-    if (!s->pool) {
+    if (!s->pool || s->poolWidth != s->currentWidth || s->poolHeight != s->currentHeight) {
         s->droppingFrame = true;
         return;
     }
@@ -422,7 +710,7 @@ void beginFrame(HD60SStreamSession* s) {
     }
     auto* base = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(pb));
     size_t stride = CVPixelBufferGetBytesPerRow(pb);
-    if (!base || stride < kVideoLineBytes) {
+    if (!base || stride < s->currentLineBytes) {
         CVPixelBufferUnlockBaseAddress(pb, 0);
         CVPixelBufferRelease(pb);
         s->droppingFrame = true;
@@ -435,13 +723,49 @@ void beginFrame(HD60SStreamSession* s) {
     s->droppingFrame = false;
 }
 
-void emitFrame(HD60SStreamSession* s) {
+void finishFrameOnBlanking(HD60SStreamSession* s) {
     if (s->activeRun <= 0) return;
+    const size_t observed = static_cast<size_t>(s->activeRun);
+    s->activeRun = 0;
+
+    const bool validHeight = observed >= kMinVideoHeight && observed <= kMaxVideoHeight && (observed & 1) == 0;
+    if (validHeight) {
+        if (observed == s->heightCand) {
+            s->heightCandStreak++;
+        } else {
+            s->heightCand = observed;
+            s->heightCandStreak = 1;
+        }
+        if ((s->awaitingHeightLock || observed != s->currentHeight) &&
+            s->heightCandStreak >= kHeightConfirmStreak) {
+            s->currentHeight = observed;
+            s->awaitingHeightLock = false;
+            s->heightCand = 0;
+            s->heightCandStreak = 0;
+            s->audioGot = 0;
+            s->fpsWindowStart = 0;
+            s->fpsWindowFrames = 0;
+            s->fpsCand = 0.0;
+            s->fpsCandStreak = 0;
+            reconfigurePoolAndNotify(s, true);
+            abortCurrentFrame(s);
+            return;
+        }
+    } else {
+        s->heightCand = 0;
+        s->heightCandStreak = 0;
+    }
+
+    if (s->awaitingHeightLock || observed > s->poolHeight || observed + 16 < s->poolHeight) {
+        abortCurrentFrame(s);
+        return;
+    }
+
     if (!s->droppingFrame && s->currentPB && s->pbLocked) {
-        if (static_cast<size_t>(s->activeRun) < kVideoHeight) {
-            for (size_t y = static_cast<size_t>(s->activeRun); y < kVideoHeight; ++y) {
+        if (observed < s->poolHeight) {
+            for (size_t y = observed; y < s->poolHeight; ++y) {
                 uint8_t* row = s->pbBase + y * s->pbStride;
-                for (size_t x = 0; x < kVideoLineBytes; x += 2) {
+                for (size_t x = 0; x < s->currentLineBytes; x += 2) {
                     row[x] = 0x10;
                     row[x + 1] = 0x80;
                 }
@@ -452,6 +776,7 @@ void emitFrame(HD60SStreamSession* s) {
         s->pbBase = nullptr;
         s->pbStride = 0;
 
+        updateFrameRateEstimate(s);
         if (s->callbacks.onVideoFrame) {
             s->callbacks.onVideoFrame(s->callbacks.context, s->currentPB);
         }
@@ -460,36 +785,25 @@ void emitFrame(HD60SStreamSession* s) {
     } else {
         abortCurrentFrame(s);
     }
-    s->activeRun = 0;
     s->droppingFrame = false;
 }
 
 void putLine(HD60SStreamSession* s, const uint8_t* linePtr, bool blanking) {
     if (blanking) {
-        emitFrame(s);
+        finishFrameOnBlanking(s);
         return;
     }
-    if (s->activeRun == 0) {
+    if (s->activeRun == 0 && !s->awaitingHeightLock) {
         beginFrame(s);
     }
-    if (!s->droppingFrame && s->pbBase && static_cast<size_t>(s->activeRun) < kVideoHeight) {
+    if (!s->awaitingHeightLock && !s->droppingFrame && s->pbBase &&
+        static_cast<size_t>(s->activeRun) < s->poolHeight) {
         std::memcpy(s->pbBase + static_cast<size_t>(s->activeRun) * s->pbStride,
-                    linePtr, kVideoLineBytes);
+                    linePtr, s->currentLineBytes);
     }
     s->activeRun++;
-    if (static_cast<size_t>(s->activeRun) == kVideoHeight) {
-        emitFrame(s);
-    }
-}
-
-void putAudio(HD60SStreamSession* s, const uint8_t* p) {
-    std::memcpy(s->audioBuf + s->audioGot, p, 8);
-    s->audioGot += 8;
-    if (s->audioGot == kAudioChunkBytes) {
-        if (s->callbacks.onAudioPCM) {
-            s->callbacks.onAudioPCM(s->callbacks.context, s->audioBuf, kAudioChunkBytes);
-        }
-        s->audioGot = 0;
+    if (static_cast<size_t>(s->activeRun) > kMaxVideoHeight) {
+        abortCurrentFrame(s);
     }
 }
 
@@ -503,54 +817,109 @@ size_t parseBuffer(HD60SStreamSession* s, const uint8_t* buf, size_t have) {
             if (p + 4 > have) break;
             s->state = ParseState::Mark;
         }
+        if (s->state == ParseState::ProbeWidth) {
+            while (p + 4 <= have && isMark(buf + p, have - p) != 1) {
+                p += 2;
+            }
+            if (p + 4 > have) break;
+            size_t lineStart = 0;
+            bool dummyBlank = false;
+            const int mr = validateFullMarker(buf, p, have, &lineStart, &dummyBlank, false, nullptr);
+            if (mr < 0) break;
+            if (mr == 0) {
+                p += 2;
+                s->probeLineBytes = 0;
+                s->probeLineStreak = 0;
+                continue;
+            }
+            if (have - lineStart < kMaxLineBytes + 128) break;
+
+            bool matched = false;
+            if (s->probeLineBytes != 0) {
+                size_t nextStart = 0;
+                const int nr = validateFullMarker(
+                    buf, lineStart + s->probeLineBytes, have, &nextStart, &dummyBlank, false, nullptr);
+                if (nr < 0) break;
+                if (nr == 1) {
+                    s->probeLineStreak++;
+                    p = lineStart + s->probeLineBytes;
+                    matched = true;
+                } else {
+                    s->probeLineBytes = 0;
+                    s->probeLineStreak = 0;
+                    p += 2;
+                    continue;
+                }
+            } else {
+                for (size_t d = kMinLineBytes; d <= kMaxLineBytes; d += 4) {
+                    size_t nextStart = 0;
+                    if (validateFullMarker(buf, lineStart + d, have, &nextStart, &dummyBlank, false, nullptr) == 1) {
+                        s->probeLineBytes = d;
+                        s->probeLineStreak = 1;
+                        p = lineStart + d;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    p += 2;
+                    continue;
+                }
+            }
+
+            if (matched && s->probeLineStreak >= kWidthProbeStreak) {
+                const size_t newWidth = s->probeLineBytes / 2;
+                s->lineMismatchCount = 0;
+                s->probeLineBytes = 0;
+                s->probeLineStreak = 0;
+                if (newWidth != s->currentWidth) {
+                    abortCurrentFrame(s);
+                    s->audioGot = 0;
+                    s->currentWidth = newWidth;
+                    s->currentLineBytes = newWidth * 2;
+                    s->awaitingHeightLock = true;
+                    s->heightCand = 0;
+                    s->heightCandStreak = 0;
+                    s->fpsWindowStart = 0;
+                    s->fpsWindowFrames = 0;
+                    s->fpsCand = 0.0;
+                    s->fpsCandStreak = 0;
+                }
+                s->state = ParseState::Mark;
+            }
+            continue;
+        }
         if (s->state == ParseState::Mark) {
-            if (have - p < 4) break;
-            size_t r = p + 2; // ff 00
-            int bad = 0;
-            while (true) {
-                if (have - r < 2) {
-                    bad = -1;
-                    break;
-                }
-                if (buf[r] != 0xff || buf[r + 1] != 0x02) break;
-                if (have - r < 12) {
-                    bad = -1;
-                    break;
-                }
-                if (buf[r + 10] != 0xff || buf[r + 11] != 0x00) {
-                    bad = 1;
-                    break;
-                }
-                r += 12;
-            }
-            if (bad < 0) break;
-            if (bad > 0) {
+            size_t nextPos = 0;
+            bool blank = false;
+            const int mr = validateFullMarker(buf, p, have, &nextPos, &blank, true, s);
+            if (mr < 0) break;
+            if (mr == 0) {
                 p += 2;
                 s->state = ParseState::Sync;
                 continue;
             }
-            if (have - r < 2) break;
-            if (buf[r] != 0x00 || (buf[r + 1] != 0x80 && buf[r + 1] != 0xab)) {
-                p += 2;
-                s->state = ParseState::Sync;
-                continue;
-            }
-            for (size_t a = p + 2; a < r; a += 12) {
-                putAudio(s, buf + a + 2);
-            }
-            s->pendingBlank = (buf[r + 1] == 0xab);
-            p = r + 2;
+            s->pendingBlank = blank;
+            p = nextPos;
             s->state = ParseState::Video;
         }
         if (s->state == ParseState::Video) {
-            if (have - p < kVideoLineBytes + 4) break;
-            if (isMark(buf + p + kVideoLineBytes, have - p - kVideoLineBytes) != 1) {
+            if (have - p < s->currentLineBytes + 4) break;
+            if (isMark(buf + p + s->currentLineBytes, have - p - s->currentLineBytes) != 1) {
                 p += 2;
-                s->state = ParseState::Sync;
+                s->lineMismatchCount++;
+                if (s->lineMismatchCount >= kLineMismatchThreshold) {
+                    s->state = ParseState::ProbeWidth;
+                    s->probeLineBytes = 0;
+                    s->probeLineStreak = 0;
+                } else {
+                    s->state = ParseState::Sync;
+                }
                 continue;
             }
+            s->lineMismatchCount = 0;
             putLine(s, buf + p, s->pendingBlank);
-            p += kVideoLineBytes;
+            p += s->currentLineBytes;
             s->state = ParseState::Mark;
         }
     }
@@ -681,11 +1050,17 @@ void performStopOnUSBThread(void* info) {
 
 } // namespace
 
-HD60SStreamSession* hd60s_stream_create(CVPixelBufferPoolRef pool, HD60SStreamCallbacks callbacks) {
-    if (!pool) return nullptr;
+HD60SStreamSession* hd60s_stream_create(HD60SStreamCallbacks callbacks) {
+    CVPixelBufferPoolRef initialPool = createPixelBufferPool(kDefaultVideoWidth, kDefaultVideoHeight);
+    if (!initialPool) return nullptr;
     auto* s = new (std::nothrow) HD60SStreamSession();
-    if (!s) return nullptr;
-    s->pool = CVPixelBufferPoolRetain(pool);
+    if (!s) {
+        CVPixelBufferPoolRelease(initialPool);
+        return nullptr;
+    }
+    s->pool = initialPool;
+    s->poolWidth = kDefaultVideoWidth;
+    s->poolHeight = kDefaultVideoHeight;
     s->callbacks = callbacks;
     return s;
 }
@@ -874,8 +1249,16 @@ void hd60s_stream_destroy(HD60SStreamSession* s) {
     if (!s) return;
     abortCurrentFrame(s);
     if (s->pool) {
+        CVPixelBufferPoolFlush(s->pool, kCVPixelBufferPoolFlushExcessBuffers);
         CVPixelBufferPoolRelease(s->pool);
         s->pool = nullptr;
     }
     delete s;
 }
+
+#ifdef HD60S_STREAM_TESTING
+void hd60s_stream_feed_bytes_for_test(HD60SStreamSession* s, const uint8_t* data, size_t len) {
+    if (!s) return;
+    processChunk(s, data, len);
+}
+#endif

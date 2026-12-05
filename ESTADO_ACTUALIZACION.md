@@ -7,7 +7,7 @@
 ## 1. Estado Actual
 
 - **Rama activa:** Rama 1 · Fase 1 — Optimización de latencia extrema y motor de presentación nativo
-- **Subfase activa:** **Subfase 1.3** (Control de energía y resiliencia ante cambios de modo HDMI en macOS y Windows 11) — **Subfase 1.1 cerrada ✅ · Subfase 1.2 cerrada ✅**
+- **Subfase activa:** **Subfase 1.3 — `macOS ✅ / Windows pendiente`** (Control de energía y resiliencia ante cambios de modo HDMI) — **Subfase 1.1 cerrada ✅ · Subfase 1.2 cerrada ✅**
 - **Etiqueta de referencia (solo local):** `baseline-v1.0.2` → commit `bfe2e57` (`v1.0.2`)
   > ⚠️ **No subir `baseline-v1.0.2` ni tags `v*` arbitrarios a `origin`:** [`.github/workflows/release-macos.yml`](.github/workflows/release-macos.yml) escucha `v*` y falla si no coincide con `CFBundleShortVersionString`. Por seguridad adicional, la línea base usa el prefijo `baseline-*` y permanece local.
 
@@ -18,7 +18,7 @@
 3. ~~Ejecutar en **Windows 11** el script de verificación de cabeceras `llvm-mingw` (`dxgi1_3.h`, `dxgi1_5.h`, `dcomp.h`, `audioclient.h`, `dwmapi.h`) y la sonda `--probe 25` antes de editar código de la **Subfase 1.2**.~~ *(Completado: cabeceras verificadas sin errores y línea base guardada en `build/metrics/windows-baseline-v1.0.2-probe25.log`; sonda sostenida `--probe 1800` disponible como validación extendida)*
 4. ~~Implementar **Subfase 1.2** en Windows 11 y validar `--probe 25`.~~ *(Completado: migración VMR-9/D3D9 → D3D11 + DXGI 1.3+ Flip Discard Waitable `MaxFrameLatency = 1`, `0` descartes y `2,21 ms` latencia media; ver Sección 3.4)*
 5. ~~Certificar **`Hardware Composed: Independent Flip`** (ventana) y **`Hardware: Independent Flip`** (pantalla completa sin bordes / `--allow-tearing`) con **Intel PresentMon** para cerrar la **Subfase 1.2**.~~ *(Completado: 100 % `Hardware Composed: Independent Flip` en fullscreen y windowed-allow-tearing, 99,89 % en windowed, 0 `Copy with GPU GDI`, `MsUntilDisplayed = 2,11 ms` con `--allow-tearing` fullscreen en `build/metrics/presentmon-*.csv`)*
-6. Abrir e implementar la **Subfase 1.3** (control de energía `IOPMLib` / `SetThreadExecutionState` y resiliencia ante cambios de modo HDMI en caliente) y ejecutar sonda sostenida `--probe 1800` de cierre de Fase 1.
+6. **Subfase 1.3 (`macOS ✅ / Windows pendiente`):** Control de energía `IOPMLib` (temporizador 10 s) y resiliencia dinámica HDMI en macOS completados (ver Sección 3.5 y Walkthrough). Pendiente implementar `SetThreadExecutionState` + reasignación dinámica HDMI en **Windows 11** y ejecutar sonda sostenida `--probe 1800` de cierre de Fase 1.
 
 ---
 
@@ -26,7 +26,7 @@
 
 | Plataforma / Área | Archivos clave | Estado técnico auditado en Fase 0 |
 | :--- | :--- | :--- |
-| **macOS Visor** | `macos/CaptureProbe.swift`, `macos/VideoView.swift`, `macos/AudioPlayback.swift`, `macos/HD60SStream.{h,cpp}`, `macos/Probe-Info.plist` | **Subfase 1.1 cerrada:** AppKit `NSWindow` + `NSView`/`CAMetalLayer` en hilo `.userInteractive` dedicado fuera de `@MainActor`; demux USB en proceso directo a `CVPixelBuffer`/`IOSurface` (`CVPixelBufferPool` 5 ranuras) + `CVMetalTextureCache` (`.gbgr422`, 0 copias GPU); presentación directa (`maximumDrawableCount = 2`, `12,58 ms` media) + modos `CAMetalDisplayLink` ProMotion (`60`/`120 Hz`); audio PCM directo a `AVAudioEngine` (sin FIFO); fullscreen en `Ctrl+F`. |
+| **macOS Visor** | `macos/CaptureProbe.swift`, `macos/VideoView.swift`, `macos/AudioPlayback.swift`, `macos/HD60SStream.{h,cpp}`, `macos/Probe-Info.plist` | **Subfase 1.1 cerrada · Subfase 1.3 macOS ✅:** AppKit `NSWindow` + `NSView`/`CAMetalLayer` en hilo `.userInteractive` dedicado (`maximumDrawableCount = 2`, presentación directa + modos `CAMetalDisplayLink` ProMotion); demux USB en proceso con detección dinámica de resolución/Hz y `CVPixelBufferPool` (`IOSurface`, 5 ranuras) reasignable sin reiniciar + `CVMetalTextureCache` (`.gbgr422`); control de energía `IOPMAssertionCreateWithName` (`PreventUserIdleDisplaySleep`) con liberación tras 10 s sin vídeo o ventana minimizada/oculta; audio PCM directo a `AVAudioEngine` con reinicio limpio de índices al cambiar de modo; fullscreen en `Ctrl+F`. |
 | **macOS Captura USB** | `macos/vendor/hd60s-arm64/src/{start.cpp,demux.c,hd60s_ids.h,hd60s_ipc.h,init_regs.h,vendor_regs.h}`, `macos/vendor/hd60s-arm64/data/cold-init-replay.txt`, `macos/build-capture.sh`, `macos/build-probe.sh` | Controlador comunitario `adam8113/hd60s-arm64` (`67a16df`, licencia **MIT**). Enumera VID `0x0FD9` y 4 PIDs (`0x004f`, `0x005e`, `0x0074`, `0x0076`), pero `start.cpp` solo ejecuta replay Gen 1 (MST3367). `phaseBulk` (alt 4) existe en `start.cpp` sin integración en el visor. |
 | **Windows 11** | `main.cpp`, `dshow_sink.{h,cpp}`, `d3d11_renderer.{h,cpp}`, `build.ps1`, `ReCapture.rc`, `resource.h` | **Subfase 1.2 cerrada ✅:** Win32 STA + filtro sink DirectShow propio (`D3D11VideoSinkFilter`, `YUY2` → buzón atómico 3 ranuras) + hilo D3D11 dedicado + **DXGI 1.3+ `FLIP_DISCARD` (`FRAME_LATENCY_WAITABLE_OBJECT`, `MaxFrameLatency = 1`)** sobre `HWND` principal + shader HLSL `float32` BT.709 (`d3dcompiler_47.dll`) + `--allow-tearing` (`Ctrl+Shift+V`) opcional para VRR en pantalla completa sin bordes (`2,11 ms` `MsUntilDisplayed` en PresentMon); audio **DirectSound (`SetSyncSource(nullptr)`)** intacto. Compila con `llvm-mingw-20261117-ucrt-x86_64` (`-std=c++17`). |
 | **CI/CD & Docs** | `.github/workflows/release-macos.yml`, `PLAN.md`, `README.md`, `plan_Actualizacion.md` | Release automatizado en tag `v*` (Windows x64 + macOS arm64 ad-hoc). `AGENTS.md`, `.agents/rules/*.md` y `.agents/skills/*/SKILL.md` activos. |
@@ -74,6 +74,17 @@
 | **Audio (`Interrupciones` / `Silencio ms`)** | `0` / `0 ms` (`1` discontinuidad, búfer `33 %`) | **`0` / `0 ms`** (`1` discontinuidad, búfer `34 %`) |
 | **Certificación Intel PresentMon** | N/A | **`Hardware Composed: Independent Flip`** (`100 %` en fullscreen `1798/1798`, fullscreen+tearing `1799/1799` y windowed+tearing `1798/1798`; `99,89 %` en windowed `1795/1797` con `2` transitorios `Composed: Flip`; **`0` `Copy with GPU GDI`**, **`0` `Dropped`**). Con `--allow-tearing` fullscreen: `SyncInterval=0`, `AllowsTearing=1`, `MsUntilDisplayed = 2,11 ms` media (`3,44 ms` máx.), `MsInPresentAPI = 0,08 ms` (`build/metrics/presentmon-*.csv`) |
 
+### 3.5 Métricas verificadas tras Subfase 1.3 — macOS (Mac mini M4, 1080p60 SDR, PS5, 2 min · 12 muestras × 10 s)
+
+| Métrica | Subfase 1.1 | **Subfase 1.3 macOS** (`build/metrics/macos-subfase1.3-*.txt`) |
+| :--- | :--- | :--- |
+| **FPS presentados / Descartes buzón** | `59,91 fps` · `4` descartes (`0,039 %`) | **`59,92 fps`** (`59,4 – 60,3 fps`) · **`4` descartes en 7 200 frames (`0,056 %`)** |
+| **Latencia recepción → presentación** | `12,58 ms` media (`9,7 – 15,3 ms`), pico `64,8 ms` | **`19,19 ms` media** (`13,2 – 33,2 ms`), pico `63,8 ms` *(A/B frente a `HEAD` `92c0ac0` en el mismo escritorio con Firefox `video-playing` activo: **`18,98 ms`** → `+0,21 ms`, sin regresión de código)* |
+| **Audio** | `0` vaciados / `1` desbordamiento | **`0` vaciados / `0` desbordamientos** (`5 762 560` muestras/canal a `48 kHz` en 1080p60; verificado también en vivo a `720p60`: detección automática `24 000 Hz`, `954 368` muestras/canal, `0` vaciados) |
+| **CPU conjunta (media / pico)** | `10,07 %` / `12,1 %` | **`10,28 %` / `11,0 %`** |
+| **RAM RSS** | `123,4 → 106,7 MiB` | **`123,7 → 120,7 MiB`** (estable) |
+| **Aserciones de energía (`pmset -g assertions`)** | `ProcessInfo.beginActivity` | **`IOPMAssertionCreateWithName` (`PreventUserIdleDisplaySleep`)**: adquirida en ~45 ms solo con señal + ventana visible + fotogramas válidos; liberada tras **10 s** al minimizar/ocultar o sin señal; recuperada al instante al restaurar; `0` aserciones al salir *(test sintético multi-resolución incluyendo `1080i` Campo 1/2 `0x80`/`0xAB` + `0xC7`/`0xEC`: `PASS frames=84 formats=3 audio1080i=15 totalAudio=113`)* |
+
 ---
 
 ## 4. Decisiones Arquitectónicas Registradas
@@ -89,6 +100,8 @@
 | `2026-12-04` | **Windows 11: Filtro sink COM propio (`D3D11VideoSinkFilter`) + SwapChain sobre `HWND` principal** | Evita `qedit.h`/`ISampleGrabber` obsoletos y elimina el `HWND` hijo `ReCaptureVideo` para habilitar `Independent Flip`; al salir de `Playing`, el SwapChain se destruye (`ClearState`/`Flush`/`InvalidateRect`) devolviendo el control limpio a GDI. |
 | `2026-12-04` | **Windows 11: Precalentamiento D3D11/HLSL antes de `control->Run()` + `d3dcompiler_47.dll`** | Compilar los shaders HLSL `float32` BT.709 en el arranque del hilo D3D11 antes de abrir el grafo DirectShow elimina 1 descarte inicial en buzón y evita `110 ms` de silencio en DirectSound al iniciar la reproducción. |
 | `2026-12-04` | **Windows 11: `ALLOW_TEARING` (VRR) opt-in (`--allow-tearing` / `Ctrl+Shift+V`)** | Mantiene `BufferCount=2` + VSync en ventana por defecto y reserva `BufferCount=3` + `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING` exclusivamente para pantalla completa sin bordes cuando el usuario lo activa y el hardware lo soporta. |
+| `2026-12-05` | **macOS: Aserción `IOKit` `PreventUserIdleDisplaySleep` por flanco + temporizador de 10 s** | Reemplaza `ProcessInfo.beginActivity` por `IOPMAssertionCreateWithName`/`IOPMAssertionRelease` ligado a señal activa + ventana visible/no minimizada/no oculta + fotogramas válidos recientes (notificación por flanco para `0` despertares extras a 60 fps), liberando tras 10 s y recuperando al primer fotograma válido. Nota: `coreaudiod` retiene `PreventUserIdleSystemSleep` mientras `AVAudioEngine` siga activo en espera (se abordará en Subfase 2.3 AUHAL). |
+| `2026-12-05` | **macOS: `CVPixelBufferPool` en `HD60SStream`, SAV Campo 1/2 (`1080i`) y remuestreo PCM adaptativo (`48/24 kHz`)** | Mueve la propiedad del pool `IOSurface` a `HD60SStreamSession` con sondeo de ancho (`ProbeWidth`, 8 líneas), confirmación de altura en borrado vertical (`0xAB`/`0xEC`, 2 frames) y soporte de marcadores BT.656 de campo 2 (`0xC7`/`0xEC`); excluye Gen 2 (`0x0076`) de CSC; `VideoRenderer` posee `drawableSize` y drena mediante barrera FIFO sin retener `MTLCommandBuffer`; `AudioBuffer` detecta la frecuencia PCM entrante (`24 000 Hz` en `720p60`/`1080i` a `74,25 MHz` frente a `48 000 Hz` en `1080p60`) y reescala sin reiniciar `AVAudioEngine`. |
 
 ---
 
@@ -97,3 +110,4 @@
 - **Fase 0 — Auditoría Forense:** Artifact `auditoria_fase0.md` (estado `bfe2e57` / `baseline-v1.0.2`).
 - **Subfase 1.1 — Optimización Metal / Zero-Copy macOS:** Artifact [`walkthrough.md`](file:///Users/ggallo/.gemini/antigravity/brain/bc379904-a8c3-45fe-8da6-474c552d1449/walkthrough.md) · Métricas en `build/metrics/macos-subfase1.1-{oslog,resources}.txt`.
 - **Subfase 1.2 — Migración D3D11 + DXGI 1.3+ Flip Discard (Windows 11):** Artifact [`walkthrough.md`](file:///C:/Users/GGA09/.gemini/antigravity/brain/8cf8d803-dcd4-401c-8c26-3b7f967bce0d/walkthrough.md) · Métricas en `build/metrics/windows-subfase1.2-probe25.log` y `build/metrics/presentmon-*.csv`.
+- **Subfase 1.3 — Control de energía y resiliencia HDMI (macOS ✅ / Windows pendiente):** Artifact [`walkthrough.md`](file:///Users/ggallo/.gemini/antigravity/brain/999e696b-9efc-443f-aa8e-8b5418d16139/walkthrough.md) · Métricas en `build/metrics/macos-subfase1.3-{oslog,resources}.txt`.

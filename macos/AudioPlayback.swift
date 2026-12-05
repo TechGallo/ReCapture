@@ -13,11 +13,47 @@ private struct AudioBuffer {
     var count = 0
     var playing = false
     var fraction = 0.0
+    var inputSampleRate: Double = 48_000.0
+    var rateLocked = false
+    var rateWindowStart: Double = 0
+    var rateWindowFrames = 0
+    var rateCandidate: Double = 0
+    var rateCandidateStreak = 0
     var rendered: UInt64 = 0
     var underruns = 0
     var overruns = 0
 
-    mutating func append(_ packet: UnsafeRawBufferPointer) {
+    mutating func reset() {
+        readFrame = 0
+        writeFrame = 0
+        count = 0
+        playing = false
+        fraction = 0
+        rateLocked = false
+        rateWindowStart = 0
+        rateWindowFrames = 0
+        rateCandidate = 0
+        rateCandidateStreak = 0
+    }
+
+    private static func quantizeSampleRate(_ rawRate: Double) -> Double {
+        let standardRates: [Double] = [8_000, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000, 96_000]
+        var bestRate: Double?
+        var bestDelta = Double.greatestFiniteMagnitude
+        for target in standardRates {
+            let delta = abs(rawRate - target)
+            if delta <= target * 0.05 && delta < bestDelta {
+                bestDelta = delta
+                bestRate = target
+            }
+        }
+        if let bestRate {
+            return bestRate
+        }
+        return min(96_000.0, max(8_000.0, rawRate.rounded()))
+    }
+
+    mutating func append(_ packet: UnsafeRawBufferPointer, receivedAt now: Double) -> Double? {
         let frames = packet.count / 4
         if count + frames > Self.capacity {
             let discarded = count + frames - Self.capacity
@@ -34,15 +70,63 @@ private struct AudioBuffer {
             writeFrame = (writeFrame + 1) % Self.capacity
         }
         count += frames
+
+        var adoptedRate: Double?
+        if rateWindowStart == 0 {
+            rateWindowStart = now
+            rateWindowFrames = 0
+        } else {
+            rateWindowFrames += frames
+            let elapsed = now - rateWindowStart
+            if !rateLocked && rateWindowFrames >= 2_400 && elapsed >= 0.045 {
+                let quantized = Self.quantizeSampleRate(Double(rateWindowFrames) / elapsed)
+                rateLocked = true
+                rateWindowStart = now
+                rateWindowFrames = 0
+                rateCandidate = 0
+                rateCandidateStreak = 0
+                if abs(quantized - inputSampleRate) > 100 {
+                    inputSampleRate = quantized
+                    adoptedRate = quantized
+                }
+            } else if rateLocked && elapsed >= 0.50 {
+                let quantized = Self.quantizeSampleRate(Double(rateWindowFrames) / elapsed)
+                rateWindowStart = now
+                rateWindowFrames = 0
+                if abs(quantized - inputSampleRate) > inputSampleRate * 0.03 {
+                    if abs(quantized - rateCandidate) <= max(100.0, quantized * 0.03) {
+                        rateCandidateStreak += 1
+                    } else {
+                        rateCandidate = quantized
+                        rateCandidateStreak = 1
+                    }
+                    if rateCandidateStreak >= 2 {
+                        inputSampleRate = quantized
+                        rateCandidate = 0
+                        rateCandidateStreak = 0
+                        adoptedRate = quantized
+                    }
+                } else {
+                    rateCandidate = 0
+                    rateCandidateStreak = 0
+                }
+            }
+        }
+        return adoptedRate
     }
 
     mutating func render(_ frames: Int, buffers: UnsafeMutableAudioBufferListPointer) -> Bool {
-        if !playing && count >= Self.startupFrames { playing = true }
+        let targetFill = max(512, min(Self.capacity / 2, Int((0.060 * inputSampleRate).rounded())))
+        if !playing && ((rateLocked && count >= targetFill) || count >= max(targetFill * 2, Self.startupFrames)) {
+            playing = true
+        }
         // The HDMI clock and output device clock can run at slightly
-        // different rates. Keep the fill near the startup level.
-        let deviation = Double(count - Self.startupFrames) / Double(Self.startupFrames)
-        let rate = 1 + min(0.006, max(-0.006, deviation * 0.015))
-        if playing && count <= Int(fraction + Double(frames) * rate) {
+        // different rates. Keep the fill near the target fill level.
+        let baseRate = inputSampleRate / 48_000.0
+        let deviation = Double(count - targetFill) / Double(targetFill)
+        let rate = baseRate * (1.0 + min(0.006, max(-0.006, deviation * 0.015)))
+        let needed = Int(ceil(fraction + Double(frames) * rate)) + 1
+        if playing && count <= needed {
             underruns += 1
             playing = false
             fraction = 0
@@ -114,12 +198,24 @@ final class AudioPlayback: @unchecked Sendable {
     func setSignalActive(_ active: Bool) {
         signalActive = active
         mixer.outputVolume = active ? volume : 0
+        if !active {
+            resetBuffer()
+        }
+    }
+
+    func resetBuffer() {
+        buffer.withLockUnchecked { $0.reset() }
     }
 
     func enqueuePCM(_ bytes: UnsafeRawPointer, count: Int) {
         autoreleasepool {
-            buffer.withLockUnchecked {
-                $0.append(UnsafeRawBufferPointer(start: bytes, count: count))
+            let now = Double(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) * 1e-9
+            let adoptedRate = buffer.withLockUnchecked {
+                $0.append(UnsafeRawBufferPointer(start: bytes, count: count), receivedAt: now)
+            }
+            if let adoptedRate {
+                Logger(subsystem: "com.techgallo.recapture.viewer", category: "audio")
+                    .notice("Frecuencia PCM de entrada: \(Int(adoptedRate.rounded()), privacy: .public) Hz")
             }
             reportProgress()
         }
@@ -128,11 +224,11 @@ final class AudioPlayback: @unchecked Sendable {
     private func reportProgress() {
         packets += 1
         if packets.isMultiple(of: 1_000) {
-            let (frames, underruns, overruns) = buffer.withLock {
-                ($0.rendered, $0.underruns, $0.overruns)
+            let (frames, underruns, overruns, inputRate) = buffer.withLock {
+                ($0.rendered, $0.underruns, $0.overruns, Int($0.inputSampleRate.rounded()))
             }
             Logger(subsystem: "com.techgallo.recapture.viewer", category: "audio")
-                .notice("PCM reproducido: \(frames, privacy: .public) muestras por canal; vaciados: \(underruns, privacy: .public); desbordamientos: \(overruns, privacy: .public)")
+                .notice("PCM reproducido: \(frames, privacy: .public) muestras por canal (\(inputRate, privacy: .public) Hz); vaciados: \(underruns, privacy: .public); desbordamientos: \(overruns, privacy: .public)")
         }
     }
 }

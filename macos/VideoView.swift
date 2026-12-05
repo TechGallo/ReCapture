@@ -32,54 +32,35 @@ enum DisplayPacingMode: String, Sendable {
         }
     }
 
-    func frameRateRange(screenMaxFPS: Int) -> CAFrameRateRange {
+    func frameRateRange(screenMaxFPS: Int, sourceFPS: Double = 60) -> CAFrameRateRange {
+        let target = Float(max(24, min(60, sourceFPS.rounded())))
         switch self {
         case .directLowLatency, .displayLinkEfficiency:
-            return CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
+            return CAFrameRateRange(minimum: target, maximum: target, preferred: target)
         case .displayLinkLowLatency:
-            let peak = Float(max(60, screenMaxFPS))
-            return CAFrameRateRange(minimum: 60, maximum: peak, preferred: peak)
+            let peak = Float(max(Int(target), screenMaxFPS))
+            return CAFrameRateRange(minimum: target, maximum: peak, preferred: peak)
         }
     }
 }
 
 final class LatestFrameMailbox: @unchecked Sendable {
-    static let width = 1920
-    static let height = 1080
-
-    let pool: CVPixelBufferPool
+    static let defaultWidth = 1920
+    static let defaultHeight = 1080
 
     private struct State: @unchecked Sendable {
         var pending: (buffer: CVPixelBuffer, receivedAt: CFTimeInterval)?
         var renderingActive = false
         var droppedSinceReport: UInt64 = 0
+        var lastFrameReceivedAt: CFTimeInterval = 0
+        var frameActivityNotified = false
         var frameAvailableHandler: (@Sendable () -> Void)?
+        var validFrameActivityHandler: (@Sendable () -> Void)?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    init() throws {
-        let poolAttributes: [CFString: Any] = [
-            kCVPixelBufferPoolMinimumBufferCountKey: 5
-        ]
-        let pixelBufferAttributes: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_422YpCbCr8_yuvs,
-            kCVPixelBufferWidthKey: Self.width,
-            kCVPixelBufferHeightKey: Self.height,
-            kCVPixelBufferBytesPerRowAlignmentKey: 64,
-            kCVPixelBufferMetalCompatibilityKey: true,
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]
-        ]
-        var createdPool: CVPixelBufferPool?
-        let status = CVPixelBufferPoolCreate(kCFAllocatorDefault,
-                                             poolAttributes as CFDictionary,
-                                             pixelBufferAttributes as CFDictionary,
-                                             &createdPool)
-        guard status == kCVReturnSuccess, let createdPool else {
-            throw ProbeFailure("No se pudo crear el pool IOSurface de vídeo (\(status)).")
-        }
-        self.pool = createdPool
-    }
+    init() {}
 
     var hasPendingFrame: Bool {
         state.withLockUnchecked { $0.pending != nil }
@@ -89,17 +70,49 @@ final class LatestFrameMailbox: @unchecked Sendable {
         state.withLockUnchecked { $0.frameAvailableHandler = handler }
     }
 
+    func setValidFrameActivityHandler(_ handler: (@Sendable () -> Void)?) {
+        state.withLockUnchecked { $0.validFrameActivityHandler = handler }
+    }
+
+    func armFrameActivityNotification() {
+        state.withLockUnchecked { $0.frameActivityNotified = false }
+    }
+
+    func hasRecentValidFrame(within window: CFTimeInterval, now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+        state.withLockUnchecked { current in
+            current.lastFrameReceivedAt > 0 && (now - current.lastFrameReceivedAt) <= window
+        }
+    }
+
+    func lastValidFrameAge(now: CFTimeInterval = CACurrentMediaTime()) -> CFTimeInterval? {
+        state.withLockUnchecked { current in
+            guard current.lastFrameReceivedAt > 0 else { return nil }
+            return max(0, now - current.lastFrameReceivedAt)
+        }
+    }
+
     func publish(_ buffer: CVPixelBuffer, receivedAt: CFTimeInterval) {
-        let (overwritten, handler): (CVPixelBuffer?, (@Sendable () -> Void)?) = state.withLockUnchecked { current in
+        let (overwritten, renderHandler, activityHandler): (
+            CVPixelBuffer?,
+            (@Sendable () -> Void)?,
+            (@Sendable () -> Void)?
+        ) = state.withLockUnchecked { current in
             let previous = current.pending?.buffer
             if previous != nil && current.renderingActive {
                 current.droppedSinceReport &+= 1
             }
             current.pending = (buffer, receivedAt)
-            return (previous, current.renderingActive ? current.frameAvailableHandler : nil)
+            current.lastFrameReceivedAt = receivedAt
+            var edgeHandler: (@Sendable () -> Void)?
+            if !current.frameActivityNotified {
+                current.frameActivityNotified = true
+                edgeHandler = current.validFrameActivityHandler
+            }
+            return (previous, current.renderingActive ? current.frameAvailableHandler : nil, edgeHandler)
         }
         _ = overwritten
-        handler?()
+        activityHandler?()
+        renderHandler?()
     }
 
     func consumeLatest() -> (buffer: CVPixelBuffer, receivedAt: CFTimeInterval, droppedSinceLast: UInt64)? {
@@ -122,6 +135,10 @@ final class LatestFrameMailbox: @unchecked Sendable {
             return previous
         }
         _ = discarded
+    }
+
+    func resetForFormatChange() {
+        clear()
     }
 
     func clear() {
@@ -149,6 +166,11 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
     private var displayLink: CAMetalDisplayLink?
     private var frameWakeSource: CFRunLoopSource?
     private var keepAlivePort: Port?
+    private var currentWidth = LatestFrameMailbox.defaultWidth
+    private var currentHeight = LatestFrameMailbox.defaultHeight
+    private var currentSourceFPS: Double = 60
+    private var currentPacingMode: DisplayPacingMode
+    private var currentScreenMaxFPS: Int
 
     private let stateLock = NSLock()
     private var renderThread: Thread?
@@ -205,6 +227,8 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
         self.queue = queue
         self.pipeline = pipeline
         self.textureCache = cache
+        self.currentPacingMode = pacingMode
+        self.currentScreenMaxFPS = screenMaxFPS
         super.init()
 
         let ready = DispatchSemaphore(value: 0)
@@ -273,7 +297,6 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
 
         let useDirect = enabled && (mode == .directLowLatency)
         let useDisplayLink = enabled && (mode != .directLowLatency)
-        let range = mode.frameRateRange(screenMaxFPS: screenMaxFPS)
         let latency = mode.preferredFrameLatency
 
         stateLock.lock()
@@ -283,8 +306,11 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
         mailbox.setRenderingActive(enabled)
         performOnRenderLoop { [weak self] in
             guard let self else { return }
+            self.currentPacingMode = mode
+            self.currentScreenMaxFPS = screenMaxFPS
             self.directActive = useDirect
             if useDisplayLink {
+                let range = mode.frameRateRange(screenMaxFPS: screenMaxFPS, sourceFPS: self.currentSourceFPS)
                 if self.displayLink == nil {
                     let link = CAMetalDisplayLink(metalLayer: self.metalLayer)
                     link.delegate = self
@@ -302,9 +328,29 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
                 }
             }
             if !enabled {
+                self.drainGPUOnRenderThread()
                 CVMetalTextureCacheFlush(self.textureCache, 0)
             } else if useDirect && self.mailbox.hasPendingFrame {
                 self.renderDirectFrame()
+            }
+        }
+    }
+
+    func reconfigureVideoFormat(width: Int, height: Int, nominalFPS: Double, resolutionChanged: Bool) {
+        performOnRenderLoop { [weak self] in
+            guard let self else { return }
+            if width > 0 && height > 0 &&
+                (resolutionChanged || width != self.currentWidth || height != self.currentHeight) {
+                self.drainAndUpdateDrawableSizeOnRenderThread(width: width, height: height)
+            }
+            if nominalFPS > 0 {
+                self.currentSourceFPS = nominalFPS
+                if let link = self.displayLink {
+                    link.preferredFrameRateRange = self.currentPacingMode.frameRateRange(
+                        screenMaxFPS: self.currentScreenMaxFPS,
+                        sourceFPS: nominalFPS
+                    )
+                }
             }
         }
     }
@@ -321,6 +367,7 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
         stateLock.unlock()
 
         mailbox.setFrameAvailableHandler(nil)
+        mailbox.setValidFrameActivityHandler(nil)
         mailbox.setRenderingActive(false)
         guard let loop else { return }
 
@@ -331,6 +378,7 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
                 self.displayLink?.isPaused = true
                 self.displayLink?.invalidate()
                 self.displayLink = nil
+                self.drainGPUOnRenderThread()
                 if let source = self.frameWakeSource {
                     CFRunLoopRemoveSource(loop, source, .commonModes)
                     CFRunLoopSourceInvalidate(source)
@@ -385,10 +433,36 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
         }
     }
 
+    private func drainGPUOnRenderThread() {
+        if let barrier = queue.makeCommandBuffer() {
+            barrier.commit()
+            barrier.waitUntilCompleted()
+        }
+    }
+
+    private func drainAndUpdateDrawableSizeOnRenderThread(width: Int, height: Int) {
+        drainGPUOnRenderThread()
+        CVMetalTextureCacheFlush(textureCache, 0)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        metalLayer.drawableSize = CGSize(width: width, height: height)
+        CATransaction.commit()
+        currentWidth = width
+        currentHeight = height
+        metrics.withLock { $0 = PresentationMetrics() }
+    }
+
     private func encodeAndPresent(
         item: (buffer: CVPixelBuffer, receivedAt: CFTimeInterval, droppedSinceLast: UInt64),
         drawable: CAMetalDrawable
     ) {
+        let bufferWidth = CVPixelBufferGetWidth(item.buffer)
+        let bufferHeight = CVPixelBufferGetHeight(item.buffer)
+        guard bufferWidth > 0 && bufferHeight > 0 else { return }
+        if bufferWidth != currentWidth || bufferHeight != currentHeight {
+            drainAndUpdateDrawableSizeOnRenderThread(width: bufferWidth, height: bufferHeight)
+        }
+
         var cvTexture: CVMetalTexture?
         let mapStatus = CVMetalTextureCacheCreateTextureFromImage(
             kCFAllocatorDefault,
@@ -396,8 +470,8 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
             item.buffer,
             nil,
             .gbgr422,
-            LatestFrameMailbox.width,
-            LatestFrameMailbox.height,
+            bufferWidth,
+            bufferHeight,
             0,
             &cvTexture
         )
