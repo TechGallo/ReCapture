@@ -40,7 +40,7 @@ if [ "$definition" = VIEWER ]; then
         -module-cache-path "$macos_directory/../build/macos/ModuleCache" -O \
         -import-objc-header "$macos_directory/HD60SStream.h" \
         -D "$definition" \
-        "$macos_directory/CaptureProbe.swift" "$macos_directory/VideoView.swift" "$macos_directory/AudioPlayback.swift" \
+        "$macos_directory/CaptureProbe.swift" "$macos_directory/ViewerUI.swift" "$macos_directory/VideoView.swift" "$macos_directory/AudioPlayback.swift" \
         "$stream_obj" -framework IOKit -framework CoreFoundation -framework CoreVideo -Xlinker -lc++ \
         -o "$contents/MacOS/$executable"
 else

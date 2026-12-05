@@ -161,6 +161,7 @@ final class AudioPlayback: @unchecked Sendable {
     private let buffer = OSAllocatedUnfairLock(initialState: AudioBuffer())
     private var packets = 0
     @MainActor private var volume: Float = 1
+    @MainActor private var muted = false
     @MainActor private var signalActive = false
 
     init() throws {
@@ -190,17 +191,28 @@ final class AudioPlayback: @unchecked Sendable {
 
     @MainActor
     func setVolume(_ volume: Float) {
-        self.volume = volume
-        mixer.outputVolume = signalActive ? volume : 0
+        self.volume = min(1, max(0, volume))
+        applyEffectiveGain()
+    }
+
+    @MainActor
+    func setMuted(_ muted: Bool) {
+        self.muted = muted
+        applyEffectiveGain()
     }
 
     @MainActor
     func setSignalActive(_ active: Bool) {
         signalActive = active
-        mixer.outputVolume = active ? volume : 0
+        applyEffectiveGain()
         if !active {
             resetBuffer()
         }
+    }
+
+    @MainActor
+    private func applyEffectiveGain() {
+        mixer.outputVolume = (signalActive && !muted) ? volume : 0
     }
 
     func resetBuffer() {

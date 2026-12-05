@@ -44,6 +44,17 @@ enum DisplayPacingMode: String, Sendable {
     }
 }
 
+struct VideoTelemetrySnapshot: Sendable {
+    var width: Int = LatestFrameMailbox.defaultWidth
+    var height: Int = LatestFrameMailbox.defaultHeight
+    var nominalFPS: Double = 60
+    var measuredFPS: Double = 0
+    var avgLatencyMs: Double = 0
+    var maxLatencyMs: Double = 0
+    var droppedFrames: UInt64 = 0
+    var pacingMode: DisplayPacingMode = .directLowLatency
+}
+
 final class LatestFrameMailbox: @unchecked Sendable {
     static let defaultWidth = 1920
     static let defaultHeight = 1080
@@ -185,21 +196,70 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
         var worst: CFTimeInterval = 0
         var dropped: UInt64 = 0
 
+        var hudCount = 0
+        var hudFirst: CFTimeInterval = 0
+        var hudTotal: CFTimeInterval = 0
+        var hudWorst: CFTimeInterval = 0
+        var totalDropped: UInt64 = 0
+        var snapshot = VideoTelemetrySnapshot()
+
+        mutating func resetForFormatChange(width: Int, height: Int) {
+            count = 0
+            first = 0
+            total = 0
+            worst = 0
+            dropped = 0
+            hudCount = 0
+            hudFirst = 0
+            hudTotal = 0
+            hudWorst = 0
+            snapshot.width = width
+            snapshot.height = height
+            snapshot.measuredFPS = 0
+            snapshot.avgLatencyMs = 0
+            snapshot.maxLatencyMs = 0
+        }
+
         mutating func record(received: CFTimeInterval, presented: CFTimeInterval, droppedSinceLast: UInt64) -> String? {
             dropped &+= droppedSinceLast
+            if droppedSinceLast > 0 {
+                totalDropped &+= droppedSinceLast
+                snapshot.droppedFrames = totalDropped
+            }
             guard presented >= received else { return nil }
             if count == 0 { first = presented }
             let latency = (presented - received) * 1_000
             count += 1
             total += latency
             worst = max(worst, latency)
+
+            if hudCount == 0 { hudFirst = presented }
+            hudCount += 1
+            hudTotal += latency
+            hudWorst = max(hudWorst, latency)
+            let hudElapsed = presented - hudFirst
+            if hudCount >= 15 && hudElapsed >= 0.8 {
+                snapshot.measuredFPS = Double(hudCount - 1) / max(hudElapsed, 0.001)
+                snapshot.avgLatencyMs = hudTotal / Double(hudCount)
+                snapshot.maxLatencyMs = hudWorst
+                snapshot.droppedFrames = totalDropped
+                hudCount = 0
+                hudFirst = 0
+                hudTotal = 0
+                hudWorst = 0
+            }
+
             guard count == 300 else { return nil }
             let fps = Double(count - 1) / max(presented - first, 0.001)
             let line = String(
                 format: "Vídeo: %.1f fps; recepción a presentación: media %.1f ms, máximo %.1f ms; descartados buzón: %llu.",
                 fps, total / Double(count), worst, dropped
             )
-            self = Self()
+            count = 0
+            first = 0
+            total = 0
+            worst = 0
+            dropped = 0
             return line
         }
     }
@@ -229,6 +289,7 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
         self.textureCache = cache
         self.currentPacingMode = pacingMode
         self.currentScreenMaxFPS = screenMaxFPS
+        self.metrics.withLock { $0.snapshot.pacingMode = pacingMode }
         super.init()
 
         let ready = DispatchSemaphore(value: 0)
@@ -304,6 +365,7 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
         stateLock.unlock()
 
         mailbox.setRenderingActive(enabled)
+        metrics.withLock { $0.snapshot.pacingMode = mode }
         performOnRenderLoop { [weak self] in
             guard let self else { return }
             self.currentPacingMode = mode
@@ -345,6 +407,7 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
             }
             if nominalFPS > 0 {
                 self.currentSourceFPS = nominalFPS
+                self.metrics.withLock { $0.snapshot.nominalFPS = nominalFPS }
                 if let link = self.displayLink {
                     link.preferredFrameRateRange = self.currentPacingMode.frameRateRange(
                         screenMaxFPS: self.currentScreenMaxFPS,
@@ -449,7 +512,11 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
         CATransaction.commit()
         currentWidth = width
         currentHeight = height
-        metrics.withLock { $0 = PresentationMetrics() }
+        metrics.withLock { $0.resetForFormatChange(width: width, height: height) }
+    }
+
+    func currentTelemetrySnapshot() -> VideoTelemetrySnapshot {
+        metrics.withLock { $0.snapshot }
     }
 
     private func encodeAndPresent(

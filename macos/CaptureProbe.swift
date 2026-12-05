@@ -328,6 +328,9 @@ final class CaptureProbe: Operation, @unchecked Sendable {
 #if VIEWER
 final class ViewerVideoView: NSView {
     var toggleFullscreen: (() -> Void)?
+    var contextMenuProvider: (() -> NSMenu?)?
+    var handleEdgeResize: ((NSEvent) -> Bool)?
+    var handleInteriorDrag: ((NSEvent) -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -339,32 +342,106 @@ final class ViewerVideoView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func makeBackingLayer() -> CALayer {
         CAMetalLayer()
     }
 
+    override func menu(for event: NSEvent) -> NSMenu? {
+        contextMenuProvider?()
+    }
+
     override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 2 { toggleFullscreen?() }
-        else { super.mouseDown(with: event) }
+        if !NSApp.isActive {
+            NSApp.activate()
+        }
+        if let window, !window.isKeyWindow {
+            window.makeKeyAndOrderFront(nil)
+        }
+        if event.clickCount == 1, handleEdgeResize?(event) == true {
+            return
+        }
+        if event.clickCount == 2 {
+            toggleFullscreen?()
+        } else if let window, !window.styleMask.contains(.fullScreen) {
+            handleInteriorDrag?(event)
+        } else {
+            super.mouseDown(with: event)
+        }
     }
 }
 
 final class PointerTrackingView: NSView {
     var pointerMoved: (() -> Void)?
     var pointerExited: (() -> Void)?
+    var toggleFullscreen: (() -> Void)?
+    var contextMenuProvider: (() -> NSMenu?)?
+    var onBoundsWidthChanged: ((CGFloat) -> Void)?
+    var updateHoverCursor: ((NSPoint) -> Void)?
+    var handleEdgeResize: ((NSEvent) -> Bool)?
+    var handleInteriorDrag: ((NSEvent) -> Void)?
     private var tracking: NSTrackingArea?
+    private var lastReportedWidth: CGFloat = -1
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func layout() {
+        super.layout()
+        let width = bounds.width
+        if abs(width - lastReportedWidth) > 0.5 {
+            lastReportedWidth = width
+            onBoundsWidthChanged?(width)
+        }
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .inVisibleRect, .activeAlways],
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .inVisibleRect, .activeAlways],
                                   owner: self, userInfo: nil)
         addTrackingArea(area)
         tracking = area
     }
 
-    override func mouseMoved(with event: NSEvent) { pointerMoved?() }
-    override func mouseExited(with event: NSEvent) { pointerExited?() }
+    override func menu(for event: NSEvent) -> NSMenu? {
+        contextMenuProvider?()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if !NSApp.isActive {
+            NSApp.activate()
+        }
+        if let window, !window.isKeyWindow {
+            window.makeKeyAndOrderFront(nil)
+        }
+        if event.clickCount == 1, handleEdgeResize?(event) == true {
+            return
+        }
+        if event.clickCount == 2 {
+            toggleFullscreen?()
+        } else if let window, !window.styleMask.contains(.fullScreen) {
+            handleInteriorDrag?(event)
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        updateHoverCursor?(event.locationInWindow)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        pointerMoved?()
+        updateHoverCursor?(event.locationInWindow)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        NSCursor.arrow.set()
+        pointerExited?()
+    }
 }
 
 @MainActor
@@ -549,27 +626,50 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let retry = NSButton()
     private var quitting = false
 #if VIEWER
+    private let miniMonitorPanel = MiniMonitorPanel(contentRect: NSRect(x: 0, y: 0, width: 480, height: 270))
     private var mailbox: LatestFrameMailbox?
     private var renderer: VideoRenderer?
     private var audio: AudioPlayback?
     private var powerController: PowerAssertionController?
-    private weak var volumeControls: NSVisualEffectView?
+    private var rootContentView: PointerTrackingView?
+    private var floatingBar: FloatingControlsBar?
+    private var hudView: TechnicalHUDView?
+    private weak var metalLayerRef: CAMetalLayer?
     private var hideControlsTask: Task<Void, Never>?
+    private var hudRefreshTask: Task<Void, Never>?
+    private var saveGeometryTask: Task<Void, Never>?
     private var cursorHidden = false
     private var retryTask: Task<Void, Never>?
-    private var escapeMonitor: Any?
+    private var keyEventMonitor: Any?
     private weak var videoView: ViewerVideoView?
     private var videoAspectConstraint: NSLayoutConstraint?
-    private var currentAspectRatio: CGFloat = 16.0 / 9.0
+    private var nativeSignalAspectSize = NSSize(width: 16, height: 9)
+    private var isMiniMonitorMode = ViewerPreferences.isMiniMonitorEnabled
+    private var miniMonitorOverFullscreen = ViewerPreferences.isMiniMonitorOverFullscreen
+    private var aspectRatioMode = ViewerPreferences.aspectRatioMode
+    private var hudVisible = ViewerPreferences.isHUDVisible
+    private var volume = ViewerPreferences.volume
+    private var isMuted = ViewerPreferences.isMuted
     private var transitioningFullscreen = false
+    private var transitioningWindowMode = false
+    private var pendingMiniMonitorAfterFullscreenExit = false
     private var signalActive = false
     private var pacingMode: DisplayPacingMode = UserDefaults.standard
         .string(forKey: DisplayPacingMode.defaultsKey)
         .flatMap(DisplayPacingMode.init(rawValue:)) ?? .directLowLatency
+    private weak var miniMonitorMenuItem: NSMenuItem?
+    private weak var floatOverFullscreenMenuItem: NSMenuItem?
+    private var aspectRatioMenuItems: [AspectRatioMode: NSMenuItem] = [:]
+    private weak var hudMenuItem: NSMenuItem?
+    private weak var muteMenuItem: NSMenuItem?
     private weak var directLowLatencyMenuItem: NSMenuItem?
     private weak var efficiencyMenuItem: NSMenuItem?
     private weak var lowLatencyMenuItem: NSMenuItem?
     private let status = NSTextField(labelWithString: "Inicializando la HD60 S…")
+
+    private var activeWindow: NSWindow {
+        isMiniMonitorMode ? miniMonitorPanel : window
+    }
 #endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -577,14 +677,43 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.title = "ReCapture"
         window.delegate = self
         window.collectionBehavior.insert(.fullScreenPrimary)
+        window.contentMinSize = ViewerPreferences.minimumContentSize
+        window.isMovableByWindowBackground = true
+        window.acceptsMouseMovedEvents = true
+        window.isReleasedWhenClosed = false
+
+        miniMonitorPanel.delegate = self
+        miniMonitorPanel.applyFloatingLevel(overFullscreen: miniMonitorOverFullscreen)
+
         let view = ViewerVideoView(frame: .zero)
         videoView = view
         view.toggleFullscreen = { [weak self] in self?.toggleFullscreen() }
-        escapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, event.window == self.window, event.keyCode == 53,
-                  self.window.styleMask.contains(.fullScreen) else { return event }
-            if !event.isARepeat { self.toggleFullscreen() }
-            return nil
+        view.contextMenuProvider = { [weak self] in self?.buildContextMenu() }
+        view.handleEdgeResize = { [weak self] event in self?.tryMiniMonitorEdgeResize(with: event) ?? false }
+        view.handleInteriorDrag = { [weak self] event in self?.performInteriorDrag(with: event) }
+
+        keyEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            if NSApp.modalWindow != nil || self.activeWindow.attachedSheet != nil || event.isARepeat || event.window !== self.activeWindow {
+                return event
+            }
+            let mods = event.modifierFlags
+                .intersection(.deviceIndependentFlagsMask)
+                .subtracting([.capsLock, .numericPad, .function])
+            let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+            if event.keyCode == 53 && mods.isEmpty && self.window.styleMask.contains(.fullScreen) {
+                self.toggleFullscreen()
+                return nil
+            }
+            if mods == [.command, .shift] && key == "p" {
+                self.toggleMiniMonitor()
+                return nil
+            }
+            if mods.isEmpty && key == "m" {
+                self.toggleMute()
+                return nil
+            }
+            return event
         }
 
         guard let metalLayer = view.layer as? CAMetalLayer else {
@@ -592,9 +721,11 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             window.makeKeyAndOrderFront(nil)
             return
         }
+        metalLayerRef = metalLayer
         metalLayer.device = MTLCreateSystemDefaultDevice()
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
+        metalLayer.isOpaque = true
         // The shader outputs SDR RGB with Rec. 709 primaries. Declare the
         // display-referred encoding so ColorSync can match the monitor.
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
@@ -630,58 +761,68 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         do {
-            audio = try AudioPlayback()
+            let playback = try AudioPlayback()
+            playback.setVolume(volume)
+            playback.setMuted(isMuted)
+            audio = playback
         } catch {
             Logger(subsystem: "com.techgallo.recapture.viewer", category: "audio")
                 .error("No se pudo iniciar la salida de audio: \(error.localizedDescription, privacy: .public)")
         }
-        let volumeLabel = NSTextField(labelWithString: "Volumen")
-        let slider = NSSlider(value: 1, minValue: 0, maxValue: 1,
-                              target: self, action: #selector(changeVolume(_:)))
-        slider.setAccessibilityLabel("Volumen de ReCapture")
-        slider.isEnabled = audio != nil
-        let controls = NSVisualEffectView()
-        controls.material = .hudWindow
-        controls.blendingMode = .withinWindow
-        controls.state = .active
-        controls.wantsLayer = true
-        controls.layer?.cornerRadius = 8
-        controls.layer?.masksToBounds = true
+
+        let controls = FloatingControlsBar()
         controls.isHidden = true
-        volumeControls = controls
-        let infoImage = NSImage(systemSymbolName: "info.circle", accessibilityDescription: "Información")
-        let info = NSButton(image: infoImage ?? NSImage(), target: self, action: #selector(showInformation))
-        info.isBordered = false
-        info.toolTip = "Información y atajos"
-        info.setAccessibilityLabel("Información y atajos")
-        let volumeStack = NSStackView(views: [volumeLabel, slider, info])
-        volumeStack.spacing = 8
-        volumeStack.translatesAutoresizingMaskIntoConstraints = false
-        controls.addSubview(volumeStack)
-        NSLayoutConstraint.activate([
-            volumeStack.leadingAnchor.constraint(equalTo: controls.leadingAnchor, constant: 10),
-            volumeStack.trailingAnchor.constraint(equalTo: controls.trailingAnchor, constant: -10),
-            volumeStack.topAnchor.constraint(equalTo: controls.topAnchor, constant: 6),
-            volumeStack.bottomAnchor.constraint(equalTo: controls.bottomAnchor, constant: -6)
-        ])
-        slider.widthAnchor.constraint(equalToConstant: 110).isActive = true
+        controls.setVolume(volume, muted: isMuted, audioEnabled: audio != nil)
+        controls.setMiniMonitorActive(isMiniMonitorMode)
+        controls.setHUDActive(hudVisible)
+        controls.onToggleMute = { [weak self] in self?.toggleMute() }
+        controls.onVolumeChanged = { [weak self] newValue in self?.applyVolumeFromSlider(newValue) }
+        controls.onToggleMiniMonitor = { [weak self] in self?.toggleMiniMonitor() }
+        controls.onToggleHUD = { [weak self] in self?.toggleHUD() }
+        controls.onShowInfo = { [weak self] in self?.showInformation() }
+        floatingBar = controls
+
+        let hud = TechnicalHUDView()
+        hud.isHidden = !hudVisible
+        hudView = hud
+
         status.textColor = .white
         status.alignment = .center
+
         let content = PointerTrackingView()
         content.wantsLayer = true
         content.layer?.backgroundColor = NSColor.black.cgColor
         content.pointerMoved = { [weak self] in self?.showVolumeControls() }
         content.pointerExited = { [weak self] in self?.restoreCursor() }
-        window.acceptsMouseMovedEvents = true
+        content.toggleFullscreen = { [weak self] in self?.toggleFullscreen() }
+        content.contextMenuProvider = { [weak self] in self?.buildContextMenu() }
+        content.onBoundsWidthChanged = { [weak self] width in
+            self?.floatingBar?.updateLayout(forContainerWidth: width)
+        }
+        content.updateHoverCursor = { [weak self] windowPoint in
+            self?.updateMiniMonitorHoverCursor(at: windowPoint)
+        }
+        content.handleEdgeResize = { [weak self] event in
+            self?.tryMiniMonitorEdgeResize(with: event) ?? false
+        }
+        content.handleInteriorDrag = { [weak self] event in
+            self?.performInteriorDrag(with: event)
+        }
+        rootContentView = content
+
         installViewerMenu()
-        for child in [view, status, controls] {
+        for child in [view, status, hud, controls] as [NSView] {
             content.addSubview(child)
             child.translatesAutoresizingMaskIntoConstraints = false
         }
         let fillWidth = view.widthAnchor.constraint(equalTo: content.widthAnchor)
         fillWidth.priority = NSLayoutConstraint.Priority(490)
-        let aspectConstraint = view.widthAnchor.constraint(equalTo: view.heightAnchor, multiplier: currentAspectRatio)
+        let aspectConstraint = view.widthAnchor.constraint(equalTo: view.heightAnchor, multiplier: effectiveVideoAspectRatio)
         videoAspectConstraint = aspectConstraint
+        let barLeadingGuard = controls.leadingAnchor.constraint(greaterThanOrEqualTo: content.leadingAnchor, constant: 12)
+        barLeadingGuard.priority = NSLayoutConstraint.Priority(999)
+        let hudTrailingGuard = hud.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -12)
+        hudTrailingGuard.priority = NSLayoutConstraint.Priority(999)
         NSLayoutConstraint.activate([
             fillWidth,
             view.centerXAnchor.constraint(equalTo: content.centerXAnchor),
@@ -690,12 +831,45 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             view.heightAnchor.constraint(lessThanOrEqualTo: content.heightAnchor),
             aspectConstraint,
             controls.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
-            controls.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -8),
+            controls.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -10),
+            barLeadingGuard,
+            hud.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            hud.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            hudTrailingGuard,
             status.centerXAnchor.constraint(equalTo: content.centerXAnchor),
             status.centerYAnchor.constraint(equalTo: content.centerYAnchor),
             status.leadingAnchor.constraint(greaterThanOrEqualTo: content.leadingAnchor, constant: 12)
         ])
-        window.contentView = content
+
+        if let restoredStandard = ViewerPreferences.restoredFrame(miniMonitor: false, referenceScreen: window.screen) {
+            window.setFrame(restoredStandard, display: false)
+        } else {
+            window.center()
+        }
+        if let restoredMini = ViewerPreferences.restoredFrame(miniMonitor: true, referenceScreen: window.screen) {
+            miniMonitorPanel.setFrame(restoredMini, display: false)
+        } else {
+            let defaultMini = ViewerPreferences.defaultMiniMonitorFrame(
+                aspectRatio: effectiveVideoAspectRatio,
+                on: window.screen ?? NSScreen.main
+            )
+            miniMonitorPanel.setFrame(defaultMini, display: false)
+        }
+
+        let targetWindow = activeWindow
+        targetWindow.contentView = content
+        applyRootContainerStyling(miniMonitor: isMiniMonitorMode)
+        syncLayerBackingScale(for: targetWindow)
+        applyAspectRatioToActiveWindow(adjustFrame: false)
+        controls.updateLayout(forContainerWidth: content.bounds.width)
+        targetWindow.makeKeyAndOrderFront(nil)
+        if isMiniMonitorMode {
+            miniMonitorPanel.invalidateShadow()
+        }
+        updateViewerMenuStates()
+        updateHUDRefreshLoop()
+        runProbe()
+        return
 #else
         window.title = "ReCapture · Diagnóstico USB"
         window.center()
@@ -723,31 +897,92 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             retry.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16)
         ])
         window.contentView = content
-#endif
         window.center()
         window.isReleasedWhenClosed = false
         window.makeKeyAndOrderFront(nil)
         runProbe()
+#endif
     }
 
 #if VIEWER
+    private var effectiveVideoAspectRatio: CGFloat {
+        if let fixed = aspectRatioMode.fixedSize {
+            return fixed.width / max(fixed.height, 1)
+        }
+        return nativeSignalAspectSize.width / max(nativeSignalAspectSize.height, 1)
+    }
+
+    private func applyRootContainerStyling(miniMonitor: Bool) {
+        guard let layer = rootContentView?.layer else { return }
+        if miniMonitor {
+            layer.cornerRadius = 10
+            layer.masksToBounds = true
+            layer.borderWidth = 1
+            layer.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        } else {
+            layer.cornerRadius = 0
+            layer.masksToBounds = false
+            layer.borderWidth = 0
+            layer.borderColor = nil
+        }
+        metalLayerRef?.isOpaque = true
+    }
+
+    private func syncLayerBackingScale(for hostWindow: NSWindow) {
+        let scale = hostWindow.backingScaleFactor
+        metalLayerRef?.contentsScale = scale
+        rootContentView?.layer?.contentsScale = scale
+    }
+
     private func installViewerMenu() {
         let menu = NSMenu()
+
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "Salir de ReCapture", action: #selector(NSApplication.terminate(_:)),
-                        keyEquivalent: "q")
+        let infoItem = appMenu.addItem(withTitle: "Información y atajos…", action: #selector(showInformation), keyEquivalent: "")
+        infoItem.target = self
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "Salir de ReCapture", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         menu.addItem(appItem)
+
         let viewItem = NSMenuItem()
         let viewMenu = NSMenu(title: "Visualización")
-        let toggle = viewMenu.addItem(withTitle: "Mostrar u ocultar volumen",
-                                      action: #selector(toggleVolumeControls), keyEquivalent: "b")
-        toggle.target = self
-        let fullscreen = viewMenu.addItem(withTitle: "Alternar pantalla completa",
-                                          action: #selector(toggleFullscreen), keyEquivalent: "f")
-        fullscreen.keyEquivalentModifierMask = [.control]
-        fullscreen.target = self
+
+        let miniItem = viewMenu.addItem(withTitle: "Minimonitor flotante", action: #selector(toggleMiniMonitor), keyEquivalent: "t")
+        miniItem.target = self
+        miniMonitorMenuItem = miniItem
+
+        let levelItem = viewMenu.addItem(withTitle: "Flotar sobre pantalla completa (nivel Menú)",
+                                         action: #selector(toggleFloatOverFullscreen), keyEquivalent: "")
+        levelItem.target = self
+        floatOverFullscreenMenuItem = levelItem
+
+        let aspectParent = NSMenuItem(title: "Relación de aspecto", action: nil, keyEquivalent: "")
+        let aspectMenu = NSMenu(title: "Relación de aspecto")
+        aspectRatioMenuItems.removeAll()
+        for mode in AspectRatioMode.allCases {
+            let item = aspectMenu.addItem(withTitle: mode.title, action: #selector(selectAspectRatio(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            aspectRatioMenuItems[mode] = item
+        }
+        aspectParent.submenu = aspectMenu
+        viewMenu.addItem(aspectParent)
+
+        viewMenu.addItem(.separator())
+
+        let barItem = viewMenu.addItem(withTitle: "Mostrar u ocultar barra", action: #selector(toggleVolumeControls), keyEquivalent: "b")
+        barItem.target = self
+
+        let hudItem = viewMenu.addItem(withTitle: "Mostrar HUD técnico", action: #selector(toggleHUD), keyEquivalent: "i")
+        hudItem.target = self
+        hudMenuItem = hudItem
+
+        let fullscreenItem = viewMenu.addItem(withTitle: "Alternar pantalla completa", action: #selector(toggleFullscreen), keyEquivalent: "f")
+        fullscreenItem.keyEquivalentModifierMask = [.command]
+        fullscreenItem.target = self
+
         viewMenu.addItem(.separator())
         let directItem = viewMenu.addItem(withTitle: "Presentación: Baja latencia directa",
                                           action: #selector(selectDirectLowLatencyPacing), keyEquivalent: "")
@@ -761,14 +996,100 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                               action: #selector(selectLowLatencyPacing), keyEquivalent: "")
         lowLatencyItem.target = self
         lowLatencyMenuItem = lowLatencyItem
-        updatePacingMenuState()
+
         viewItem.submenu = viewMenu
         menu.addItem(viewItem)
+
+        let audioItem = NSMenuItem()
+        let audioMenu = NSMenu(title: "Audio")
+        let muteItem = audioMenu.addItem(withTitle: "Silenciar audio", action: #selector(toggleMute), keyEquivalent: "m")
+        muteItem.keyEquivalentModifierMask = []
+        muteItem.target = self
+        muteMenuItem = muteItem
+
+        let upChar = String(UnicodeScalar(NSUpArrowFunctionKey)!)
+        let volUpItem = audioMenu.addItem(withTitle: "Subir volumen", action: #selector(increaseVolume), keyEquivalent: upChar)
+        volUpItem.keyEquivalentModifierMask = [.command]
+        volUpItem.target = self
+
+        let downChar = String(UnicodeScalar(NSDownArrowFunctionKey)!)
+        let volDownItem = audioMenu.addItem(withTitle: "Bajar volumen", action: #selector(decreaseVolume), keyEquivalent: downChar)
+        volDownItem.keyEquivalentModifierMask = [.command]
+        volDownItem.target = self
+
+        audioMenu.addItem(.separator())
+        let outputNote = audioMenu.addItem(withTitle: "Salida de audio: Sistema (AUHAL en Subfase 2.3)", action: nil, keyEquivalent: "")
+        outputNote.isEnabled = false
+        audioItem.submenu = audioMenu
+        menu.addItem(audioItem)
+
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Ventana")
+        let minimizeItem = windowMenu.addItem(withTitle: "Minimizar", action: #selector(minimizeActiveWindow), keyEquivalent: "m")
+        minimizeItem.target = self
+        let closeItem = windowMenu.addItem(withTitle: "Cerrar ventana", action: #selector(closeActiveWindow), keyEquivalent: "w")
+        closeItem.target = self
+        windowItem.submenu = windowMenu
+        menu.addItem(windowItem)
+
         NSApp.mainMenu = menu
+        updateViewerMenuStates()
+    }
+
+    private func buildContextMenu() -> NSMenu {
+        let menu = NSMenu()
+        let mini = menu.addItem(withTitle: "Minimonitor flotante", action: #selector(toggleMiniMonitor), keyEquivalent: "")
+        mini.target = self
+        mini.state = isMiniMonitorMode ? .on : .off
+
+        let overFS = menu.addItem(withTitle: "Flotar sobre pantalla completa (nivel Menú)",
+                                  action: #selector(toggleFloatOverFullscreen), keyEquivalent: "")
+        overFS.target = self
+        overFS.state = miniMonitorOverFullscreen ? .on : .off
+
+        let aspectParent = NSMenuItem(title: "Relación de aspecto", action: nil, keyEquivalent: "")
+        let aspectMenu = NSMenu()
+        for mode in AspectRatioMode.allCases {
+            let item = aspectMenu.addItem(withTitle: mode.title, action: #selector(selectAspectRatio(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = (mode == aspectRatioMode) ? .on : .off
+        }
+        aspectParent.submenu = aspectMenu
+        menu.addItem(aspectParent)
+
+        menu.addItem(.separator())
+
+        let mute = menu.addItem(withTitle: "Silenciar audio", action: #selector(toggleMute), keyEquivalent: "")
+        mute.target = self
+        mute.state = isMuted ? .on : .off
+
+        let hud = menu.addItem(withTitle: "Mostrar HUD técnico", action: #selector(toggleHUD), keyEquivalent: "")
+        hud.target = self
+        hud.state = hudVisible ? .on : .off
+
+        let barTitle = (floatingBar?.isHidden ?? true) ? "Mostrar barra de controles" : "Ocultar barra de controles"
+        let bar = menu.addItem(withTitle: barTitle, action: #selector(toggleVolumeControls), keyEquivalent: "")
+        bar.target = self
+
+        let fs = menu.addItem(withTitle: "Alternar pantalla completa", action: #selector(toggleFullscreen), keyEquivalent: "")
+        fs.target = self
+        return menu
+    }
+
+    private func updateViewerMenuStates() {
+        miniMonitorMenuItem?.state = isMiniMonitorMode ? .on : .off
+        floatOverFullscreenMenuItem?.state = miniMonitorOverFullscreen ? .on : .off
+        for (mode, item) in aspectRatioMenuItems {
+            item.state = (mode == aspectRatioMode) ? .on : .off
+        }
+        hudMenuItem?.state = hudVisible ? .on : .off
+        muteMenuItem?.state = isMuted ? .on : .off
+        updatePacingMenuState()
     }
 
     private func currentScreenMaxFPS() -> Int {
-        window.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 60
+        activeWindow.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 60
     }
 
     private func updatePacingMenuState() {
@@ -788,8 +1109,320 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func selectEfficiencyPacing() { setPacingMode(.displayLinkEfficiency) }
     @objc private func selectLowLatencyPacing() { setPacingMode(.displayLinkLowLatency) }
 
+    @objc private func toggleMiniMonitor() {
+        setMiniMonitorMode(!isMiniMonitorMode)
+    }
+
+    @objc private func toggleFloatOverFullscreen() {
+        miniMonitorOverFullscreen.toggle()
+        ViewerPreferences.isMiniMonitorOverFullscreen = miniMonitorOverFullscreen
+        miniMonitorPanel.applyFloatingLevel(overFullscreen: miniMonitorOverFullscreen)
+        updateViewerMenuStates()
+    }
+
+    @objc private func selectAspectRatio(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = AspectRatioMode(rawValue: raw) else { return }
+        aspectRatioMode = mode
+        ViewerPreferences.aspectRatioMode = mode
+        applyAspectRatioToActiveWindow(adjustFrame: true)
+        updateViewerMenuStates()
+    }
+
+    @objc private func toggleHUD() {
+        hudVisible.toggle()
+        ViewerPreferences.isHUDVisible = hudVisible
+        hudView?.isHidden = !hudVisible
+        floatingBar?.setHUDActive(hudVisible)
+        updateViewerMenuStates()
+        updateHUDRefreshLoop()
+    }
+
+    @objc private func toggleMute() {
+        isMuted.toggle()
+        ViewerPreferences.isMuted = isMuted
+        audio?.setMuted(isMuted)
+        floatingBar?.setVolume(volume, muted: isMuted, audioEnabled: audio != nil)
+        updateViewerMenuStates()
+        showVolumeControls()
+    }
+
+    @objc private func increaseVolume() {
+        adjustVolume(by: 0.05)
+    }
+
+    @objc private func decreaseVolume() {
+        adjustVolume(by: -0.05)
+    }
+
+    private func adjustVolume(by delta: Float) {
+        volume = min(1.0, max(0.0, volume + delta))
+        ViewerPreferences.volume = volume
+        if delta > 0 && isMuted {
+            isMuted = false
+            ViewerPreferences.isMuted = false
+            audio?.setMuted(false)
+        }
+        audio?.setVolume(volume)
+        floatingBar?.setVolume(volume, muted: isMuted, audioEnabled: audio != nil)
+        updateViewerMenuStates()
+        showVolumeControls()
+    }
+
+    private func applyVolumeFromSlider(_ newValue: Float) {
+        volume = min(1.0, max(0.0, newValue))
+        ViewerPreferences.volume = volume
+        if volume > 0 && isMuted {
+            isMuted = false
+            ViewerPreferences.isMuted = false
+            audio?.setMuted(false)
+        }
+        audio?.setVolume(volume)
+        floatingBar?.setVolume(volume, muted: isMuted, audioEnabled: audio != nil)
+        updateViewerMenuStates()
+        showVolumeControls()
+    }
+
+    @objc private func minimizeActiveWindow() {
+        if isMiniMonitorMode {
+            setMiniMonitorMode(false)
+            window.miniaturize(nil)
+        } else {
+            window.performMiniaturize(nil)
+        }
+    }
+
+    @objc private func closeActiveWindow() {
+        if isMiniMonitorMode {
+            saveActiveWindowGeometryNow()
+            NSApp.terminate(nil)
+        } else {
+            window.performClose(nil)
+        }
+    }
+
+    private func setMiniMonitorMode(_ enabled: Bool, persistPreference: Bool = true) {
+        guard enabled != isMiniMonitorMode, !transitioningWindowMode else { return }
+        if enabled && window.styleMask.contains(.fullScreen) {
+            pendingMiniMonitorAfterFullscreenExit = true
+            window.toggleFullScreen(nil)
+            return
+        }
+        guard let rootContentView else { return }
+
+        restoreCursor()
+        saveActiveWindowGeometryNow()
+
+        let outgoingWindow = activeWindow
+        let incomingWindow: NSWindow = enabled ? miniMonitorPanel : window
+        let anchorScreen = outgoingWindow.screen
+
+        transitioningWindowMode = true
+        updateRenderState()
+
+        outgoingWindow.contentView = NSView()
+        incomingWindow.contentView = rootContentView
+
+        isMiniMonitorMode = enabled
+        if persistPreference {
+            ViewerPreferences.isMiniMonitorEnabled = enabled
+        }
+
+        applyRootContainerStyling(miniMonitor: enabled)
+        if let restored = ViewerPreferences.restoredFrame(miniMonitor: enabled, referenceScreen: anchorScreen) {
+            incomingWindow.setFrame(restored, display: false)
+        } else if enabled {
+            let fallback = ViewerPreferences.defaultMiniMonitorFrame(
+                aspectRatio: effectiveVideoAspectRatio,
+                on: anchorScreen
+            )
+            incomingWindow.setFrame(fallback, display: false)
+        }
+
+        syncLayerBackingScale(for: incomingWindow)
+        applyAspectRatioToActiveWindow(adjustFrame: false)
+        floatingBar?.setMiniMonitorActive(enabled)
+        floatingBar?.updateLayout(forContainerWidth: rootContentView.bounds.width)
+        updateViewerMenuStates()
+
+        if NSApp.isActive {
+            incomingWindow.makeKeyAndOrderFront(nil)
+        } else {
+            incomingWindow.orderFront(nil)
+        }
+        outgoingWindow.orderOut(nil)
+        if enabled {
+            miniMonitorPanel.applyFloatingLevel(overFullscreen: miniMonitorOverFullscreen)
+        }
+
+        transitioningWindowMode = false
+        updateRenderState()
+    }
+
+    private func isPointInVisibleFloatingBar(_ windowPoint: NSPoint) -> Bool {
+        guard let floatingBar, !floatingBar.isHidden, let rootContentView else { return false }
+        let localPoint = rootContentView.convert(windowPoint, from: nil)
+        return floatingBar.frame.contains(localPoint)
+    }
+
+    private func updateMiniMonitorHoverCursor(at windowPoint: NSPoint) {
+        guard isMiniMonitorMode, !cursorHidden, !isPointInVisibleFloatingBar(windowPoint) else {
+            if !cursorHidden { NSCursor.arrow.set() }
+            return
+        }
+        let edge = miniMonitorPanel.resizeEdge(at: windowPoint)
+        if edge.isEmpty {
+            NSCursor.arrow.set()
+        } else {
+            miniMonitorPanel.resizeCursor(for: edge).set()
+        }
+    }
+
+    private func tryMiniMonitorEdgeResize(with event: NSEvent) -> Bool {
+        guard isMiniMonitorMode, !isPointInVisibleFloatingBar(event.locationInWindow) else { return false }
+        let edge = miniMonitorPanel.resizeEdge(at: event.locationInWindow)
+        guard !edge.isEmpty else { return false }
+        let lockedAspect: CGFloat? = (aspectRatioMode == .free) ? nil : effectiveVideoAspectRatio
+        miniMonitorPanel.performEdgeResize(
+            with: event,
+            edge: edge,
+            aspectRatio: lockedAspect,
+            onDidResize: { [weak self] width in
+                self?.floatingBar?.updateLayout(forContainerWidth: width)
+            },
+            onFinished: { [weak self] in
+                guard let self else { return }
+                self.saveActiveWindowGeometryNow()
+                let point = self.miniMonitorPanel.mouseLocationOutsideOfEventStream
+                self.updateMiniMonitorHoverCursor(at: point)
+            }
+        )
+        return true
+    }
+
+    private func performInteriorDrag(with event: NSEvent) {
+        let host = activeWindow
+        guard !host.styleMask.contains(.fullScreen),
+              !isPointInVisibleFloatingBar(event.locationInWindow) else { return }
+        let startOrigin = host.frame.origin
+        let startMouse = NSEvent.mouseLocation
+        var moved = false
+
+        host.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { trackedEvent, stop in
+            guard let trackedEvent else { return }
+            if trackedEvent.type == .leftMouseUp {
+                stop.pointee = true
+                if moved {
+                    if self.isMiniMonitorMode {
+                        self.miniMonitorPanel.invalidateShadow()
+                    }
+                    self.saveActiveWindowGeometryNow()
+                }
+                return
+            }
+
+            let currentMouse = NSEvent.mouseLocation
+            let dx = currentMouse.x - startMouse.x
+            let dy = currentMouse.y - startMouse.y
+            if !moved && hypot(dx, dy) >= 2 {
+                moved = true
+            }
+            if moved {
+                host.setFrameOrigin(NSPoint(
+                    x: (startOrigin.x + dx).rounded(),
+                    y: (startOrigin.y + dy).rounded()
+                ))
+            }
+        }
+    }
+
+    private func applyAspectRatioToActiveWindow(adjustFrame: Bool) {
+        let ratio = effectiveVideoAspectRatio
+        if let videoView {
+            videoAspectConstraint?.isActive = false
+            let updated = videoView.widthAnchor.constraint(equalTo: videoView.heightAnchor, multiplier: ratio)
+            updated.isActive = true
+            videoAspectConstraint = updated
+        }
+
+        let host = activeWindow
+        let isFullscreen = host.styleMask.contains(.fullScreen)
+        if isFullscreen || aspectRatioMode == .free {
+            host.resizeIncrements = NSSize(width: 1, height: 1)
+            return
+        }
+
+        let targetAspectSize = aspectRatioMode.fixedSize ?? nativeSignalAspectSize
+        host.contentAspectRatio = targetAspectSize
+
+        guard adjustFrame else { return }
+        let currentFrame = host.frame
+        let currentContent = host.contentRect(forFrameRect: currentFrame)
+        let desiredContentWidth = max(ViewerPreferences.minimumContentSize.width, currentContent.width)
+        let desiredContentHeight = max(ViewerPreferences.minimumContentSize.height, (desiredContentWidth / max(ratio, 0.25)).rounded())
+        var nextFrame = host.frameRect(forContentRect: NSRect(
+            x: currentContent.origin.x,
+            y: currentContent.origin.y,
+            width: desiredContentWidth,
+            height: desiredContentHeight
+        ))
+        nextFrame.origin.x = currentFrame.midX - nextFrame.width / 2
+        nextFrame.origin.y = currentFrame.midY - nextFrame.height / 2
+        if let visible = (host.screen ?? NSScreen.main)?.visibleFrame {
+            nextFrame = ViewerPreferences.clampFrame(nextFrame, toVisibleFrame: visible)
+        }
+        host.setFrame(nextFrame, display: true)
+        if isMiniMonitorMode {
+            miniMonitorPanel.invalidateShadow()
+        }
+        saveActiveWindowGeometryNow()
+    }
+
+    private func saveActiveWindowGeometryNow() {
+        let host = activeWindow
+        guard !host.styleMask.contains(.fullScreen), !transitioningFullscreen else { return }
+        ViewerPreferences.saveWindowFrame(host.frame, screen: host.screen, miniMonitor: isMiniMonitorMode)
+    }
+
+    private func scheduleGeometrySave() {
+        saveGeometryTask?.cancel()
+        saveGeometryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(300)) }
+            catch { return }
+            self?.saveActiveWindowGeometryNow()
+        }
+    }
+
+    private func updateHUDRefreshLoop() {
+        hudRefreshTask?.cancel()
+        hudRefreshTask = nil
+        guard hudVisible else { return }
+        refreshHUDNow()
+        hudRefreshTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) }
+                catch { return }
+                self?.refreshHUDNow()
+            }
+        }
+    }
+
+    private func refreshHUDNow() {
+        guard hudVisible, let hudView else { return }
+        let snapshot = renderer?.currentTelemetrySnapshot() ?? VideoTelemetrySnapshot()
+        hudView.update(snapshot: snapshot, signalActive: signalActive)
+    }
+
     @objc private func toggleFullscreen() {
-        guard !transitioningFullscreen else { return }
+        guard !transitioningFullscreen && !transitioningWindowMode else { return }
+        if isMiniMonitorMode {
+            setMiniMonitorMode(false, persistPreference: true)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.transitioningFullscreen else { return }
+                self.window.toggleFullScreen(nil)
+            }
+            return
+        }
         window.toggleFullScreen(nil)
     }
 
@@ -799,40 +1432,105 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowDidExitFullScreen(_ notification: Notification) { endFullscreenTransition() }
     func windowDidFailToEnterFullScreen(_ window: NSWindow) { endFullscreenTransition() }
     func windowDidFailToExitFullScreen(_ window: NSWindow) { endFullscreenTransition() }
-    func windowDidChangeOcclusionState(_ notification: Notification) { updateRenderState() }
-    func windowDidMiniaturize(_ notification: Notification) { updateRenderState() }
-    func windowDidDeminiaturize(_ notification: Notification) { updateRenderState() }
-    func applicationDidHide(_ notification: Notification) { updateRenderState() }
-    func applicationDidUnhide(_ notification: Notification) { updateRenderState() }
-    func windowDidChangeScreen(_ notification: Notification) {
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === activeWindow else { return }
         updateRenderState()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === activeWindow else { return }
+        updateRenderState()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === activeWindow else { return }
+        updateRenderState()
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        guard let sender = notification.object as? NSWindow, sender === activeWindow else { return }
+        syncLayerBackingScale(for: sender)
+        updateRenderState()
+        scheduleGeometrySave()
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        guard let sender = notification.object as? NSWindow, sender === activeWindow else { return }
+        syncLayerBackingScale(for: sender)
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === activeWindow, !transitioningWindowMode else { return }
+        scheduleGeometrySave()
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === activeWindow, !transitioningWindowMode else { return }
+        if isMiniMonitorMode {
+            miniMonitorPanel.invalidateShadow()
+        }
+        if let width = rootContentView?.bounds.width {
+            floatingBar?.updateLayout(forContainerWidth: width)
+        }
+        scheduleGeometrySave()
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === activeWindow, !transitioningWindowMode else { return }
+        if isMiniMonitorMode {
+            miniMonitorPanel.invalidateShadow()
+        }
+        saveActiveWindowGeometryNow()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === activeWindow,
+              !transitioningWindowMode, !quitting else { return }
+        saveActiveWindowGeometryNow()
+        NSApp.terminate(nil)
     }
 
     private func beginFullscreenTransition() {
         restoreCursor()
+        if !window.styleMask.contains(.fullScreen) {
+            ViewerPreferences.saveWindowFrame(window.frame, screen: window.screen, miniMonitor: false)
+        }
         transitioningFullscreen = true
+        window.resizeIncrements = NSSize(width: 1, height: 1)
         updateRenderState()
     }
 
     private func endFullscreenTransition() {
         transitioningFullscreen = false
+        if !window.styleMask.contains(.fullScreen) {
+            applyAspectRatioToActiveWindow(adjustFrame: false)
+        }
         updateRenderState()
+        if pendingMiniMonitorAfterFullscreenExit && !window.styleMask.contains(.fullScreen) {
+            pendingMiniMonitorAfterFullscreenExit = false
+            DispatchQueue.main.async { [weak self] in
+                self?.setMiniMonitorMode(true)
+            }
+        }
     }
 
     private func updateRenderState() {
-        let windowVisible = !window.isMiniaturized
-            && window.isVisible
+        let host = activeWindow
+        let windowVisible = !host.isMiniaturized
+            && host.isVisible
             && !NSApp.isHidden
-            && window.occlusionState.contains(.visible)
+            && host.occlusionState.contains(.visible)
         let shouldRender = signalActive
             && !transitioningFullscreen
+            && !transitioningWindowMode
             && !(videoView?.isHidden ?? true)
             && windowVisible
         renderer?.configurePresentation(
             enabled: shouldRender,
             mode: pacingMode,
             screenMaxFPS: currentScreenMaxFPS(),
-            isFullscreen: window.styleMask.contains(.fullScreen)
+            isFullscreen: host.styleMask.contains(.fullScreen)
         )
         powerController?.update(signalActive: signalActive, windowVisible: windowVisible)
     }
@@ -843,6 +1541,7 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         videoView?.isHidden = !visible
         audio?.setSignalActive(visible)
         updateRenderState()
+        refreshHUDNow()
     }
 
     private func applyVideoFormatChange(_ format: HD60SVideoFormat) {
@@ -851,14 +1550,14 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let aspectW = format.aspectWidth > 0 ? CGFloat(format.aspectWidth) : CGFloat(format.width)
         let aspectH = format.aspectHeight > 0 ? CGFloat(format.aspectHeight) : CGFloat(format.height)
-        let newRatio = aspectW / max(aspectH, 1)
-        if abs(newRatio - currentAspectRatio) > 0.01, let videoView {
-            currentAspectRatio = newRatio
-            videoAspectConstraint?.isActive = false
-            let updated = videoView.widthAnchor.constraint(equalTo: videoView.heightAnchor, multiplier: newRatio)
-            updated.isActive = true
-            videoAspectConstraint = updated
+        let nextAspectSize = NSSize(width: max(aspectW, 1), height: max(aspectH, 1))
+        let previousRatio = nativeSignalAspectSize.width / max(nativeSignalAspectSize.height, 1)
+        let newRatio = nextAspectSize.width / max(nextAspectSize.height, 1)
+        nativeSignalAspectSize = nextAspectSize
+        if abs(newRatio - previousRatio) > 0.01 {
+            applyAspectRatioToActiveWindow(adjustFrame: aspectRatioMode == .auto)
         }
+        refreshHUDNow()
         let roundedFPS = Int(format.nominalFPS.rounded())
         Logger(subsystem: "com.techgallo.recapture.viewer", category: "video")
             .notice("Formato HDMI: \(format.width, privacy: .public)x\(format.height, privacy: .public) @ \(roundedFPS, privacy: .public) Hz (aspecto \(Int(aspectW), privacy: .public):\(Int(aspectH), privacy: .public)).")
@@ -872,7 +1571,10 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    func windowDidResignKey(_ notification: Notification) { restoreCursor() }
+    func windowDidResignKey(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === activeWindow else { return }
+        restoreCursor()
+    }
 
     private func restoreCursor() {
         guard cursorHidden else { return }
@@ -881,10 +1583,12 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func hideVolumeControls() {
-        volumeControls?.isHidden = true
-        guard !cursorHidden, window.isKeyWindow, window.attachedSheet == nil,
-              let content = window.contentView else { return }
-        let pointer = content.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        floatingBar?.isHidden = true
+        let host = activeWindow
+        guard !cursorHidden, host.isKeyWindow, host.attachedSheet == nil,
+              NSApp.modalWindow == nil,
+              let content = host.contentView else { return }
+        let pointer = content.convert(host.mouseLocationOutsideOfEventStream, from: nil)
         guard content.bounds.contains(pointer) else { return }
         NSCursor.hide()
         cursorHidden = true
@@ -892,7 +1596,7 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func showVolumeControls() {
         restoreCursor()
-        volumeControls?.isHidden = false
+        floatingBar?.isHidden = false
         hideControlsTask?.cancel()
         hideControlsTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(3)) }
@@ -902,8 +1606,8 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func toggleVolumeControls() {
-        guard let volumeControls else { return }
-        if volumeControls.isHidden {
+        guard let floatingBar else { return }
+        if floatingBar.isHidden {
             showVolumeControls()
         } else {
             hideControlsTask?.cancel()
@@ -912,7 +1616,7 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func showInformation() {
-        guard window.attachedSheet == nil else { return }
+        guard activeWindow.attachedSheet == nil, NSApp.modalWindow == nil else { return }
         restoreCursor()
         hideControlsTask?.cancel()
         let metadata = Bundle.main
@@ -925,20 +1629,26 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         Versión \(version)
         \(copyright)
 
-        Doble clic o ⌃F · Alternar pantalla completa
+        ⌘T / ⌘⇧P · Alternar minimonitor flotante
+        ⌘F / Doble clic · Alternar pantalla completa
         Esc · Salir de pantalla completa
-        ⌘B · Mostrar u ocultar la barra
+        M · Silenciar o reactivar audio
+        ⌘↑ / ⌘↓ · Subir o bajar volumen
+        ⌘I · Mostrar u ocultar HUD técnico
+        ⌘B · Mostrar u ocultar la barra flotante
         ⌘Q · Salir de ReCapture
         """
         alert.addButton(withTitle: "Cerrar")
-        alert.beginSheetModal(for: window) { [weak self] _ in
-            self?.showVolumeControls()
+        if isMiniMonitorMode {
+            NSApp.activate()
+            _ = alert.runModal()
+            miniMonitorPanel.orderFront(nil)
+            showVolumeControls()
+        } else {
+            alert.beginSheetModal(for: window) { [weak self] _ in
+                self?.showVolumeControls()
+            }
         }
-    }
-
-    @objc private func changeVolume(_ sender: NSSlider) {
-        audio?.setVolume(sender.floatValue)
-        showVolumeControls()
     }
 #endif
 
@@ -996,17 +1706,33 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         queue.addOperation(probe)
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+#if VIEWER
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard !transitioningWindowMode else { return }
+        activeWindow.makeKeyAndOrderFront(nil)
+    }
+#endif
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+#if VIEWER
+        return false
+#else
+        return true
+#endif
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
 #if VIEWER
+        saveActiveWindowGeometryNow()
         retryTask?.cancel()
         hideControlsTask?.cancel()
+        hudRefreshTask?.cancel()
+        saveGeometryTask?.cancel()
         renderer?.stop()
         powerController?.releaseImmediately()
         restoreCursor()
-        if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
-        escapeMonitor = nil
+        if let keyEventMonitor { NSEvent.removeMonitor(keyEventMonitor) }
+        keyEventMonitor = nil
 #endif
         guard !retry.isEnabled else { return .terminateNow }
         quitting = true
