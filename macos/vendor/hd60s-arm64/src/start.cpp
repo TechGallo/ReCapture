@@ -36,6 +36,10 @@
 
 static IOUSBDeviceInterface500**    gDev = nullptr;
 static IOUSBInterfaceInterface500** gIf  = nullptr;
+static UInt16 gProductId = 0;
+static UInt8  gDeviceSpeed = 0;
+static std::atomic<uint64_t> gStreamBytes{0};
+static std::atomic<bool> gStreamStop{false};
 static int  gVerbose = 0;
 static bool gPollWanted = false;
 static bool gReportHDMI = false;
@@ -88,8 +92,33 @@ static const char* ioerr(IOReturn r) {
 
 static thread_local IOReturn gLastControlResult = kIOReturnSuccess;
 
+static bool isAllowedControlTransfer(uint8_t bReq, uint16_t wValue, bool in) {
+    if (bReq == 0xA0) return false; // Hard-block FX3 firmware/EEPROM upload opcode
+    switch (bReq) {
+        case 0xC0:
+            if (!in) {
+                if (wValue >= 0x50A0 && wValue <= 0x50AF) return false; // Hard-block I2C EEPROM writes
+                if (wValue != T_MCU && wValue != T_VIDEO && wValue != 0x5098 && wValue != T_PORT)
+                    return false;
+            }
+            return true;
+        case 0xC1:
+        case 0xC2:
+        case 0xC6:
+        case 0xC7:
+        case 0xEC:
+            return true;
+        default:
+            return false;
+    }
+}
+
 static IOReturn ctl(uint8_t bReq, uint16_t wValue, uint16_t wIndex,
                     void* buf, uint16_t len, bool in, UInt32 ms = 250) {
+    if (!isAllowedControlTransfer(bReq, wValue, in)) {
+        gLastControlResult = kIOReturnNotPermitted;
+        return kIOReturnNotPermitted;
+    }
     IOUSBDevRequestTO q; memset(&q, 0, sizeof q);
     q.bmRequestType = USBmakebmRequestType(in ? kUSBIn : kUSBOut, kUSBVendor, kUSBDevice);
     q.bRequest = bReq; q.wValue = wValue; q.wIndex = wIndex;
@@ -199,6 +228,8 @@ static void releaseDevice() {
         (*gDev)->Release(gDev);
         gDev = nullptr;
     }
+    gProductId = 0;
+    gDeviceSpeed = 0;
 }
 
 static bool openDevice(bool quiet = false) {
@@ -230,7 +261,7 @@ static bool openDevice(bool quiet = false) {
             (*pl)->Release(pl);
             if (d) { UInt16 v, p;
                 (*d)->GetDeviceVendor(d, &v); (*d)->GetDeviceProduct(d, &p);
-                if (isHD60S(v, p)) { gDev = d; IOObjectRelease(s); break; }
+                if (isHD60S(v, p)) { gDev = d; gProductId = p; IOObjectRelease(s); break; }
                 (*d)->Release(d); }
         } else if (ours) {
             pluginFail++;
@@ -276,14 +307,20 @@ static bool openDevice(bool quiet = false) {
         (*gDev)->GetConfiguration(gDev, &c);
     }
     UInt8 speed = 0; (*gDev)->GetDeviceSpeed(gDev, &speed);
+    gDeviceSpeed = speed;
     UInt8 nc = 0; (*gDev)->GetNumberOfConfigurations(gDev, &nc);
     // IOKit: 0 low, 1 full, 2 high, 3 super, 4 super+
     static const char* sn[] = { "low", "full", "high (USB 2.0 link)", "SuperSpeed", "SuperSpeed+" };
     if (!quiet) {
-        printf("  device open, config %u (of %u), speed %s\n", c, nc,
+        printf("recapture-device=vid:0x%04x,pid:0x%04x,gen:%u,rx:%s,speed:%u\n",
+               VID, gProductId, hd60sGeneration(gProductId), hd60sRxChipName(gProductId), speed);
+        printf("  device open, PID 0x%04x (%s), config %u (of %u), speed %s\n",
+               gProductId, hd60sGenerationLabel(gProductId), c, nc,
                speed < 5 ? sn[speed] : "?");
-        if (speed < 3)
-            printf("  WARNING: not a SuperSpeed link. Alt 2 does not exist at USB 2.0.\n");
+        if (!isHD60SSuperSpeed(speed)) {
+            if (gExclusive) reportStatus("usb2");
+            printf("  WARNING: USB 2.0/1.x link negotiated (not SuperSpeed). Alt 2/4 require USB 3.0 SuperSpeed.\n");
+        }
     }
     return true;
 }
@@ -396,6 +433,12 @@ static bool claimInterface0() {
 
 // Read-only. Touches no write path at all.
 static int phaseProbe() {
+    printf("\n-- USB identity & link --\n");
+    printf("  VID/PID      : 0x%04X:0x%04X\n", VID, gProductId);
+    printf("  generation   : %s\n", hd60sGenerationLabel(gProductId));
+    printf("  USB speed    : %s%s\n", hd60sSpeedLabel(gDeviceSpeed),
+           isHD60SSuperSpeed(gDeviceSpeed) ? "" : "  [WARNING: USB 2.0 LINK - NOT SUPERSPEED]");
+
     // Work up from the request that cannot fail to the one we need, so a
     // timeout says which layer is dead rather than just "no answer".
     printf("\n-- control endpoint --\n");
@@ -429,17 +472,22 @@ static int phaseProbe() {
         if (v < 0) { printf("  (MCU silent, skipping the rest of the register reads)\n");
                      break; }
     }
-    printf("\n-- video front end (0x9d, per page) --\n");
-    printf("  page 0: 0xab=0x%02x 0xb3=0x%02x 0xb0=0x%02x\n",
-           vidRead(0,0xab), vidRead(0,0xb3), vidRead(0,0xb0));
-    printf("  page 1: 0x24=0x%02x 0x25=0x%02x 0x26=0x%02x\n",
-           vidRead(1,0x24), vidRead(1,0x25), vidRead(1,0x26));
-    printf("  page 2: 0x0e=0x%02x 0x27=0x%02x 0x20=0x%02x 0x11=0x%02x 0x12=0x%02x\n",
-           vidRead(2,0x0e), vidRead(2,0x27), vidRead(2,0x20),
-           vidRead(2,0x11), vidRead(2,0x12));
-    printf("  page 0: 0x55=0x%02x   (capture, locked: 0x03)\n", vidRead(0,0x55));
-    printf("\n  readiness (page 2 reg 0x0e): 0x%02x  %s\n", vidRead(2,0x0e),
-           vidRead(2,0x0e) == 0 ? "ALREADY READY" : "not zero - needs arming");
+    if (isHD60SGen2(gProductId)) {
+        printf("\n-- video front end (Gen 2 IT6802E) --\n");
+        printf("  skipping MST3367 0x509c register reads on PID 0x%04x\n", gProductId);
+    } else {
+        printf("\n-- video front end (0x9d, per page) --\n");
+        printf("  page 0: 0xab=0x%02x 0xb3=0x%02x 0xb0=0x%02x\n",
+               vidRead(0,0xab), vidRead(0,0xb3), vidRead(0,0xb0));
+        printf("  page 1: 0x24=0x%02x 0x25=0x%02x 0x26=0x%02x\n",
+               vidRead(1,0x24), vidRead(1,0x25), vidRead(1,0x26));
+        printf("  page 2: 0x0e=0x%02x 0x27=0x%02x 0x20=0x%02x 0x11=0x%02x 0x12=0x%02x\n",
+               vidRead(2,0x0e), vidRead(2,0x27), vidRead(2,0x20),
+               vidRead(2,0x11), vidRead(2,0x12));
+        printf("  page 0: 0x55=0x%02x   (capture, locked: 0x03)\n", vidRead(0,0x55));
+        printf("\n  readiness (page 2 reg 0x0e): 0x%02x  %s\n", vidRead(2,0x0e),
+               vidRead(2,0x0e) == 0 ? "ALREADY READY" : "not zero - needs arming");
+    }
     printf("\n-- GPIO 0x39 --\n  0x%02x\n", gpioRead(0x0039));
 
     if (!gIf && !claimInterface0()) return 3;
@@ -714,15 +762,36 @@ static void* pollThread(void*) {
 // Read the HDMI lock without running the maintenance writes.
 static void* reportHDMIThread(void*) {
     int previous = -2;
+    uint64_t lastBytes = gStreamBytes.load(std::memory_order_relaxed);
+    double lastMove = CFAbsoluteTimeGetCurrent();
     while (gPoll) {
-        // The lock register also returns 0x7f with a working input on some
-        // units. The colour setup already uses the AVI InfoFrame valid bit.
-        const int avi = vidRead(2, 0x48);
-        if (gLastControlResult == kIOReturnNoDevice || gLastControlResult == kIOReturnNotAttached) {
-            reportStatus("missing");
-            break;
+        int state = -1;
+        if (isHD60SGen2(gProductId)) {
+            UInt8 spd = 0;
+            IOReturn sr = gDev ? (*gDev)->GetDeviceSpeed(gDev, &spd) : kIOReturnNoDevice;
+            if (sr == kIOReturnNoDevice || sr == kIOReturnNotAttached) {
+                reportStatus("missing");
+                break;
+            }
+            const uint64_t nowBytes = gStreamBytes.load(std::memory_order_relaxed);
+            const double now = CFAbsoluteTimeGetCurrent();
+            if (nowBytes != lastBytes) {
+                lastBytes = nowBytes;
+                lastMove = now;
+                state = 1;
+            } else {
+                state = (now - lastMove) < 0.75 ? 1 : 0;
+            }
+        } else {
+            // The lock register also returns 0x7f with a working input on some
+            // units. The colour setup already uses the AVI InfoFrame valid bit.
+            const int avi = vidRead(2, 0x48);
+            if (gLastControlResult == kIOReturnNoDevice || gLastControlResult == kIOReturnNotAttached) {
+                reportStatus("missing");
+                break;
+            }
+            state = avi < 0 ? -1 : (avi & 0x80) != 0;
         }
-        const int state = avi < 0 ? -1 : (avi & 0x80) != 0;
         if (state != previous) {
             reportStatus(state == 1 ? "locked" : state == 0 ? "unlocked" : "unknown");
             previous = state;
@@ -1107,9 +1176,26 @@ static int phaseRestart() {
     return phaseBringup("data/cold-init-replay.txt", kColdInitEnoughOps);
 }
 
-// Capture bring-up in one shot: cold-init replay + colour.
-// maxOps <= 0 means the whole file; default bringup uses kColdInitEnoughOps.
+// Capture bring-up in one shot:
+//   - Gen 1 (MST3367): cold-init replay + colour + TX normalize.
+//   - Gen 2 (IT6802E, 0x0076): lightweight FX3 wake only if gpio 0x0039 <= 0;
+//     never replays Gen 1 cold-init or touches 0x509c.
 static int phaseBringup(const char* replayPath, int maxOps) {
+    if (isHD60SGen2(gProductId)) {
+        printf("\n-- bringup: Gen 2 IT6802E (PID 0x%04x) lightweight init --\n", gProductId);
+        int g39 = gpioRead(0x0039);
+        printf("  gpio 0x39 -> %s%02x\n", g39 < 0 ? "TIMEOUT (" : "0x", g39 < 0 ? 0 : g39);
+        if (g39 <= 0) {
+            printf("  FX3 dormant; running minimal wake (0xC2/0xC7/0xC1)\n");
+            if (phaseWake() < 0) return 2;
+        } else {
+            int m = mcuRead(0x0e);
+            printf("  MCU 0x0e -> %s%02x (skipping Gen 1 cold-init replay)\n",
+                   m < 0 ? "no answer (" : "0x", m < 0 ? 0 : m);
+        }
+        return 0;
+    }
+
     printf("\n-- bringup: replay + colour");
     if (maxOps > 0) printf(" (first %d ops)", maxOps);
     printf(" --\n");
@@ -1371,7 +1457,10 @@ struct X { uint8_t* b; IOUSBLowLatencyIsocFrame* f; };
 static X gX[NB];
 static void submit(X* x);
 static CFRunLoopRef gLoop = nullptr;
-static void onStreamInt(int) { if (gLoop) CFRunLoopStop(gLoop); }
+static void onStreamInt(int) {
+    gStreamStop.store(true, std::memory_order_relaxed);
+    if (gLoop) CFRunLoopStop(gLoop);
+}
 
 static void isoCB(void* rc, IOReturn r, void*) {
     if (gReportHDMI && (r == kIOReturnNoDevice || r == kIOReturnNotAttached)) {
@@ -1388,7 +1477,11 @@ static void isoCB(void* rc, IOReturn r, void*) {
                  if (n != gLastSize) { gSizes[gNSizes % 8] = n; gNSizes++; gLastSize = n; }
                  if (gOut) fwrite(x->b + (size_t)i * gReq, 1, n, gOut); }
     }
-    if (got) { gD++; gTot += got; }
+    if (got) {
+        gD++;
+        gTot += got;
+        gStreamBytes.fetch_add(got, std::memory_order_relaxed);
+    }
     if (gN <= 3)
         printf("  cb#%u result=0x%08x first frames:", gN, r),
         printf(" [%u/0x%x] [%u/0x%x] [%u/0x%x]\n",
@@ -1414,12 +1507,10 @@ static void submit(X* x) {
 }
 
 // Alt 4 is a bulk endpoint. No frame scheduling, no bandwidth reservation,
-// no low-latency buffers: if the card is producing anything at all, a plain
-// ReadPipeTO will show it. This separates "card is silent" from "my isoc
-// scheduling is wrong", which the isoc path alone cannot do.
+// no low-latency buffers.
 static int phaseBulk(int secs, const char* out) {
     IOReturn sa = (*gIf)->SetAlternateInterface(gIf, 4);
-    printf("\n-- bulk test on alt 4 -> 0x%08x --\n", sa);
+    printf("\n-- bulk stream on alt 4 -> 0x%08x --\n", sa);
     if (sa != kIOReturnSuccess) return 5;
     UInt8 np = 0; (*gIf)->GetNumEndpoints(gIf, &np);
     UInt8 pipe = 0, dir, num, tt, ival, burst, mult; UInt16 mps = 0, bpi = 0;
@@ -1429,37 +1520,85 @@ static int phaseBulk(int secs, const char* out) {
         if (dir == kUSBIn && tt == kUSBBulk) { pipe = p; break; }
     }
     if (!pipe) { printf("  no bulk IN pipe on alt 4\n"); return 5; }
-    printf("  ep 0x%02x bulk mps=%u, reading for %d s\n", (unsigned)(num | 0x80), mps, secs);
+    printf("  ep 0x%02x bulk mps=%u burst=%u, streaming %s\n",
+           (unsigned)(num | 0x80), mps, burst, secs > 0 ? "timed" : "until interrupted");
 
     const UInt32 CH = 262144;
     uint8_t* buf = (uint8_t*)malloc(CH);
+    if (!buf) { (*gIf)->SetAlternateInterface(gIf, 0); return 6; }
     FILE* f = out ? fopen(out, "wb") : nullptr;
-    UInt64 total = 0; int reads = 0, timeouts = 0, stalls = 0;
-    for (int i = 0; i < secs * 4; i++) {
+    if (out && !f) { free(buf); (*gIf)->SetAlternateInterface(gIf, 0); return 6; }
+
+    gStreamStop.store(false, std::memory_order_relaxed);
+    gStreamBytes.store(0, std::memory_order_relaxed);
+    if (secs <= 0) {
+        signal(SIGINT, onStreamInt);
+        signal(SIGTERM, onStreamInt);
+    }
+
+    pthread_t th;
+    bool polling = false;
+    if (gPollWanted || gReportHDMI) {
+        gPoll = true;
+        polling = pthread_create(&th, nullptr,
+                                 gReportHDMI ? reportHDMIThread : pollThread, nullptr) == 0;
+        if (!polling) printf("  could not start the control polling thread\n");
+    }
+
+    double t0 = CFAbsoluteTimeGetCurrent();
+    UInt64 total = 0, transfers = 0, errors = 0;
+    UInt32 timeouts = 0, stalls = 0;
+    bool missing = false;
+    while (!gStreamStop.load(std::memory_order_relaxed)) {
+        if (secs > 0 && (CFAbsoluteTimeGetCurrent() - t0) >= secs) break;
         UInt32 n = CH;
         IOReturn r = (*gIf)->ReadPipeTO(gIf, pipe, buf, &n, 250, 500);
-        reads++;
-        // ReadPipeTO leaves n at the requested size on timeout, so counting it
-        // unconditionally reports megabytes of zeros that were never read.
+        transfers++;
         if (r == kIOReturnSuccess) {
-            if (n) { total += n; if (f) fwrite(buf, 1, n, f); }
+            if (n) {
+                total += n;
+                gStreamBytes.fetch_add(n, std::memory_order_relaxed);
+                if (f) fwrite(buf, 1, n, f);
+            }
         } else if (r == kIOUSBTransactionTimeout) {
             timeouts++;
         } else if (r == kIOUSBPipeStalled) {
-            stalls++; (*gIf)->ClearPipeStallBothEnds(gIf, pipe);
-        } else if (i < 3) printf("  read %d -> 0x%08x %s\n", i, r, ioerr(r));
-        if (total && reads <= 3)
-            printf("  first bytes:"),
-            printf(" %02x %02x %02x %02x %02x %02x %02x %02x\n",
+            stalls++;
+            errors++;
+            (*gIf)->ClearPipeStallBothEnds(gIf, pipe);
+        } else if (r == kIOReturnNoDevice || r == kIOReturnNotAttached) {
+            missing = true;
+            if (gReportHDMI || gExclusive) reportStatus("missing");
+            break;
+        } else if (r != kIOReturnAborted) {
+            errors++;
+            if (errors <= 3) printf("  bulk read %llu -> 0x%08x %s\n",
+                                    (unsigned long long)transfers, r, ioerr(r));
+        }
+        if (total && transfers <= 3)
+            printf("  first bytes: %02x %02x %02x %02x %02x %02x %02x %02x\n",
                    buf[0],buf[1],buf[2],buf[3],buf[4],buf[5],buf[6],buf[7]);
+    }
+
+    if (polling) {
+        gPoll = false;
+        pthread_join(th, nullptr);
     }
     if (f) fclose(f);
     free(buf);
-    printf("\n  reads %d, timeouts %d, stalls %d\n", reads, timeouts, stalls);
+    double elapsed = CFAbsoluteTimeGetCurrent() - t0;
+    if (elapsed < 0.001) elapsed = 0.001;
+
+    printf("recapture-usb-stats=mode:bulk,alt:4,transfers:%llu,errors:%llu,bytes:%llu\n",
+           (unsigned long long)transfers, (unsigned long long)errors, (unsigned long long)total);
+    printf("\n  transfers %llu, timeouts %u, stalls %u, errors %llu\n",
+           (unsigned long long)transfers, timeouts, stalls, (unsigned long long)errors);
     printf("  total bytes : %llu (%.2f MB)\n", (unsigned long long)total, total / 1e6);
-    if (total) printf("  DATA on bulk -> %s\n", out ? out : "(discarded)");
+    if (total) printf("  rate        : %.1f MB/s -> %s\n",
+                      total / 1e6 / (secs > 0 ? secs : elapsed), out ? out : "(discarded)");
     else       printf("  nothing on bulk either: the card is not producing frames.\n");
     (*gIf)->SetAlternateInterface(gIf, 0);
+    if (missing) return 4;
     return total ? 0 : 7;
 }
 
@@ -1590,6 +1729,8 @@ static int phaseStream(int alt, int secs, const char* out) {
     double elapsed = CFAbsoluteTimeGetCurrent() - t0;
     if (elapsed < 0.001) elapsed = 0.001;
 
+    printf("recapture-usb-stats=mode:isoc,alt:%d,transfers:%u,errors:%u,bytes:%llu\n",
+           alt, gN, gErr, (unsigned long long)gTot);
     printf("\n  transfers   : %u  (%u carried data, %u frame errors)\n", gN, gD, gErr);
     printf("  microframes : %u of %u carried data (%.1f%%)\n", gFrames, gN * NF,
            gN ? 100.0 * gFrames / (gN * (double)NF) : 0.0);
@@ -1795,23 +1936,23 @@ int main(int argc, char** argv) {
     } else if (!strcmp(cmd, "wake")) {
         rc = phaseWake() < 0 ? 2 : 0;
     } else if (!strcmp(cmd, "arm") || !strcmp(cmd, "stream")) {
-        if (mcuRead(0x0e) < 0) {
-            printf("  MCU is not answering. Nothing to arm.\n");
-            releaseDevice(); return 2;
-        }
-        if (prologue) phasePrologue();
-        if (maintain) phaseMaintain();
-        if (doFormat && phaseFormat(force) < 0) { rc = 4; goto done; }
-        if (gVfix) phaseVfix();
-        if (gArm) phaseArm();
-        int r = gArm ? phaseWaitReady(iter) : 0;
-        if (r < 0) { rc = 4; }
-        else {
-            printf("  ready after %d iterations (%.2f s)\n", r, r * 0.007);
-            if (!strcmp(cmd, "stream")) {
-                if (!claimInterface0()) rc = 3;
-                else rc = (alt == 4) ? phaseBulk(secs, out) : phaseStream(alt, secs, out);
+        if (!isHD60SGen2(gProductId)) {
+            if (mcuRead(0x0e) < 0) {
+                printf("  MCU is not answering. Nothing to arm.\n");
+                releaseDevice(); return 2;
             }
+            if (prologue) phasePrologue();
+            if (maintain) phaseMaintain();
+            if (doFormat && phaseFormat(force) < 0) { rc = 4; goto done; }
+            if (gVfix) phaseVfix();
+            if (gArm) phaseArm();
+            int r = gArm ? phaseWaitReady(iter) : 0;
+            if (r < 0) { rc = 4; goto done; }
+            printf("  ready after %d iterations (%.2f s)\n", r, r * 0.007);
+        }
+        if (!strcmp(cmd, "stream")) {
+            if (!claimInterface0()) rc = 3;
+            else rc = (alt == 4) ? phaseBulk(secs, out) : phaseStream(alt, secs, out);
         }
     } else { usage(); rc = 1; }
 

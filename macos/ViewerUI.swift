@@ -31,6 +31,36 @@ enum AspectRatioMode: String, CaseIterable, Sendable {
     }
 }
 
+enum HD60SAudioInputMode: String, CaseIterable, Sendable {
+    case hdmi
+    case analog35mm
+
+    var title: String {
+        switch self {
+        case .hdmi: return "Audio HDMI"
+        case .analog35mm: return "Entrada analógica 3,5 mm (Chat Link)"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .hdmi: return "HDMI"
+        case .analog35mm: return "3,5 mm (Chat Link)"
+        }
+    }
+
+    var cValue: HD60SAudioInput {
+        switch self {
+        case .hdmi: return HD60S_AUDIO_INPUT_HDMI
+        case .analog35mm: return HD60S_AUDIO_INPUT_ANALOG_35MM
+        }
+    }
+
+    init(cValue: UInt8) {
+        self = (cValue == UInt8(HD60S_AUDIO_INPUT_ANALOG_35MM.rawValue)) ? .analog35mm : .hdmi
+    }
+}
+
 @MainActor
 enum ViewerPreferences {
     private static let defaults = UserDefaults.standard
@@ -47,6 +77,8 @@ enum ViewerPreferences {
         static let standardWindowDisplayID = "StandardWindowDisplayID"
         static let miniMonitorFrame = "MiniMonitorFrame"
         static let miniMonitorDisplayID = "MiniMonitorDisplayID"
+        static let usbBulkEnabled = "HD60SUSBBulkEnabled"
+        static let hd60sAudioInput = "HD60SAudioInput"
     }
 
     static let minimumContentSize = NSSize(width: 320, height: 180)
@@ -72,6 +104,19 @@ enum ViewerPreferences {
     static var isHUDVisible: Bool {
         get { defaults.bool(forKey: Key.hudVisible) }
         set { defaults.set(newValue, forKey: Key.hudVisible) }
+    }
+
+    static var isUSBBulkEnabled: Bool {
+        get { defaults.bool(forKey: Key.usbBulkEnabled) }
+        set { defaults.set(newValue, forKey: Key.usbBulkEnabled) }
+    }
+
+    static var hd60sAudioInput: HD60SAudioInputMode {
+        get {
+            defaults.string(forKey: Key.hd60sAudioInput)
+                .flatMap(HD60SAudioInputMode.init(rawValue:)) ?? .hdmi
+        }
+        set { defaults.set(newValue.rawValue, forKey: Key.hd60sAudioInput) }
     }
 
     static var volume: Float {
@@ -366,6 +411,7 @@ final class FloatingControlsBar: NSVisualEffectView, NSMenuDelegate {
     var onToggleMute: (() -> Void)?
     var onVolumeChanged: ((Float) -> Void)?
     var onSelectAudioOutputDevice: ((String?) -> Void)?
+    var onToggleHD60SAudioInput: (() -> Void)?
     var onMenuTrackingChanged: ((Bool) -> Void)?
     var onToggleMiniMonitor: (() -> Void)?
     var onToggleHUD: (() -> Void)?
@@ -375,6 +421,7 @@ final class FloatingControlsBar: NSVisualEffectView, NSMenuDelegate {
     private let muteButton = NSButton()
     private let volumeSlider = NSSlider(value: 1, minValue: 0, maxValue: 1, target: nil, action: nil)
     private let audioOutputPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let audioInputButton = NSButton()
     private let pinButton = NSButton()
     private let hudButton = NSButton()
     private let infoButton = NSButton()
@@ -385,6 +432,8 @@ final class FloatingControlsBar: NSVisualEffectView, NSMenuDelegate {
     private var currentVolume: Float = 1
     private var isMuted = false
     private var audioAvailable = false
+    private var hd60sAudioInputAvailable = false
+    private var lastContainerWidth: CGFloat = 640
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -438,6 +487,15 @@ final class FloatingControlsBar: NSVisualEffectView, NSMenuDelegate {
         updateAudioOutputDevices([], selectedUID: nil)
 
         configureIconButton(
+            audioInputButton,
+            symbolName: "cable.connector",
+            accessibilityLabel: "Entrada de audio HD60 S",
+            toolTip: "Entrada HD60 S: Audio HDMI",
+            action: #selector(handleAudioInputClicked)
+        )
+        audioInputButton.isHidden = true
+
+        configureIconButton(
             pinButton,
             symbolName: "pin",
             accessibilityLabel: "Minimonitor flotante",
@@ -466,7 +524,7 @@ final class FloatingControlsBar: NSVisualEffectView, NSMenuDelegate {
         stack.spacing = 6
         stack.detachesHiddenViews = true
         stack.translatesAutoresizingMaskIntoConstraints = false
-        for view in [muteButton, volumeSlider, audioOutputPopup, pinButton, hudButton, infoButton] {
+        for view in [muteButton, volumeSlider, audioOutputPopup, audioInputButton, pinButton, hudButton, infoButton] {
             stack.addArrangedSubview(view)
         }
         addSubview(stack)
@@ -501,9 +559,29 @@ final class FloatingControlsBar: NSVisualEffectView, NSMenuDelegate {
     }
 
     func updateLayout(forContainerWidth width: CGFloat) {
+        lastContainerWidth = width
         let shouldHidePopup = width < 380
         if audioOutputPopup.isHidden != shouldHidePopup {
             audioOutputPopup.isHidden = shouldHidePopup
+        }
+        let shouldHideInput = !hd60sAudioInputAvailable || width < 420
+        if audioInputButton.isHidden != shouldHideInput {
+            audioInputButton.isHidden = shouldHideInput
+        }
+    }
+
+    func updateHD60SAudioInput(available: Bool, mode: HD60SAudioInputMode) {
+        hd60sAudioInputAvailable = available
+        let isAnalog = (mode == .analog35mm)
+        let symbol = isAnalog ? "headphones" : "cable.connector"
+        audioInputButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Entrada de audio HD60 S")
+        audioInputButton.contentTintColor = isAnalog ? .controlAccentColor : .labelColor
+        audioInputButton.toolTip = isAnalog
+            ? "Entrada HD60 S: Analógica 3,5 mm (Chat Link) · clic para cambiar a HDMI"
+            : "Entrada HD60 S: Audio HDMI · clic para cambiar a 3,5 mm (Chat Link)"
+        let shouldHideInput = !available || lastContainerWidth < 420
+        if audioInputButton.isHidden != shouldHideInput {
+            audioInputButton.isHidden = shouldHideInput
         }
     }
 
@@ -587,6 +665,7 @@ final class FloatingControlsBar: NSVisualEffectView, NSMenuDelegate {
     }
 
     @objc private func handlePinClicked() { onToggleMiniMonitor?() }
+    @objc private func handleAudioInputClicked() { onToggleHD60SAudioInput?() }
     @objc private func handleHUDClicked() { onToggleHUD?() }
     @objc private func handleInfoClicked() { onShowInfo?() }
 

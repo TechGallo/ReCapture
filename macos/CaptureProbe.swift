@@ -19,6 +19,8 @@ private final class StreamCallbackContext: @unchecked Sendable {
     let audio: AudioPlayback?
     let report: @Sendable (String) -> Void
     let onFormatChanged: @Sendable (HD60SVideoFormat) -> Void
+    let onDiagnosticsChanged: @Sendable (HD60SUSBDiagnostics) -> Void
+    let onCodecAudit: @Sendable (HD60SCodecAudit) -> Void
     let started: CFTimeInterval
 
     init(
@@ -26,50 +28,131 @@ private final class StreamCallbackContext: @unchecked Sendable {
         renderer: VideoRenderer?,
         audio: AudioPlayback?,
         onFormatChanged: @escaping @Sendable (HD60SVideoFormat) -> Void,
+        onDiagnosticsChanged: @escaping @Sendable (HD60SUSBDiagnostics) -> Void,
+        onCodecAudit: @escaping @Sendable (HD60SCodecAudit) -> Void,
         report: @escaping @Sendable (String) -> Void
     ) {
         self.mailbox = mailbox
         self.renderer = renderer
         self.audio = audio
         self.onFormatChanged = onFormatChanged
+        self.onDiagnosticsChanged = onDiagnosticsChanged
+        self.onCodecAudit = onCodecAudit
         self.report = report
         self.started = ProcessInfo.processInfo.systemUptime
     }
 }
 #endif
 
+private struct ParsedUSBDeviceInfo {
+    var vendorId: UInt16 = 0x0FD9
+    var productId: UInt16 = 0
+    var generation: Int = 0
+    var rxChip: String = ""
+    var speed: Int = -1
+
+    var generationLabel: String {
+        switch generation {
+        case 1: return "Gen 1 MST3367"
+        case 2: return "Gen 2 IT6802E"
+        default: return rxChip.isEmpty ? "Desconocida" : rxChip
+        }
+    }
+
+    var speedLabel: String {
+        switch speed {
+        case 0: return "Low Speed (USB 1.0)"
+        case 1: return "Full Speed (USB 1.1)"
+        case 2: return "High Speed (USB 2.0)"
+        case 3: return "SuperSpeed (USB 3.0)"
+        case 4: return "SuperSpeed+ (USB 3.1/3.2)"
+        default: return "Desconocida"
+        }
+    }
+
+    var isSuperSpeed: Bool { speed >= 3 }
+}
+
+private struct ParsedUSBStats {
+    var mode: String = ""
+    var alt: Int = 2
+    var transfers: UInt64 = 0
+    var errors: UInt64 = 0
+    var bytes: UInt64 = 0
+}
+
 final class CaptureProbe: Operation, @unchecked Sendable {
     private let report: @Sendable (String) -> Void
     private let seconds: Int
+    private let useUSBBulk: Bool
     private let video: LatestFrameMailbox?
     private let audio: AudioPlayback?
     private let lock = NSLock()
     private var processes: [Process] = []
     #if VIEWER
     private let renderer: VideoRenderer?
+    private let initialAudioInput: HD60SAudioInputMode
+    private let skipBringupIfAwake: Bool
     private let onFormatChanged: @Sendable (HD60SVideoFormat) -> Void
+    private let onDiagnosticsChanged: @Sendable (HD60SUSBDiagnostics) -> Void
+    private let onCodecAudit: @Sendable (HD60SCodecAudit) -> Void
     private var streamSession: OpaquePointer?
     #endif
 
     #if VIEWER
     init(
         seconds: Int,
+        useUSBBulk: Bool = false,
+        initialAudioInput: HD60SAudioInputMode = .hdmi,
+        skipBringupIfAwake: Bool = false,
         video: LatestFrameMailbox? = nil,
         renderer: VideoRenderer? = nil,
         audio: AudioPlayback? = nil,
         onFormatChanged: @escaping @Sendable (HD60SVideoFormat) -> Void = { _ in },
+        onDiagnosticsChanged: @escaping @Sendable (HD60SUSBDiagnostics) -> Void = { _ in },
+        onCodecAudit: @escaping @Sendable (HD60SCodecAudit) -> Void = { _ in },
         report: @escaping @Sendable (String) -> Void
     ) {
         self.seconds = seconds
+        self.useUSBBulk = useUSBBulk
+        self.initialAudioInput = initialAudioInput
+        self.skipBringupIfAwake = skipBringupIfAwake
         self.video = video
         self.renderer = renderer
         self.audio = audio
         self.onFormatChanged = onFormatChanged
+        self.onDiagnosticsChanged = onDiagnosticsChanged
+        self.onCodecAudit = onCodecAudit
         self.report = report
     }
+
+    func setAudioInput(_ mode: HD60SAudioInputMode) {
+        lock.lock()
+        let session = streamSession
+        lock.unlock()
+        if let session {
+            hd60s_stream_set_audio_input(session, mode.cValue)
+        }
+    }
+
+    func currentDiagnostics() -> HD60SUSBDiagnostics? {
+        lock.lock()
+        let session = streamSession
+        lock.unlock()
+        guard let session else { return nil }
+        var diag = HD60SUSBDiagnostics()
+        return hd60s_stream_get_diagnostics(session, &diag) ? diag : nil
+    }
     #else
-    init(seconds: Int, video: LatestFrameMailbox? = nil, audio: AudioPlayback? = nil, report: @escaping @Sendable (String) -> Void) {
+    init(
+        seconds: Int,
+        useUSBBulk: Bool = false,
+        video: LatestFrameMailbox? = nil,
+        audio: AudioPlayback? = nil,
+        report: @escaping @Sendable (String) -> Void
+    ) {
         self.seconds = seconds
+        self.useUSBBulk = useUSBBulk
         self.video = video
         self.audio = audio
         self.report = report
@@ -113,6 +196,8 @@ final class CaptureProbe: Operation, @unchecked Sendable {
             renderer: renderer,
             audio: audio,
             onFormatChanged: onFormatChanged,
+            onDiagnosticsChanged: onDiagnosticsChanged,
+            onCodecAudit: onCodecAudit,
             report: report
         )
         var callbacks = HD60SStreamCallbacks()
@@ -137,6 +222,7 @@ final class CaptureProbe: Operation, @unchecked Sendable {
             case "unlocked": headline = "Sin señal HDMI"
             case "missing": headline = "Capturadora no encontrada"
             case "busy": headline = "Capturadora ocupada"
+            case "usb2": headline = "⚠️ Enlace USB 2.0 detectado: usa un cable y puerto USB 3.0 SuperSpeed"
             case "unknown": headline = "Estado HDMI no disponible"
             default: return
             }
@@ -157,8 +243,22 @@ final class CaptureProbe: Operation, @unchecked Sendable {
             )
             context.onFormatChanged(format)
         }
+        callbacks.onDiagnosticsChanged = { rawCtx, diag in
+            guard let rawCtx else { return }
+            let context = Unmanaged<StreamCallbackContext>.fromOpaque(rawCtx).takeUnretainedValue()
+            context.onDiagnosticsChanged(diag)
+        }
+        callbacks.onCodecAudit = { rawCtx, audit in
+            guard let rawCtx else { return }
+            let context = Unmanaged<StreamCallbackContext>.fromOpaque(rawCtx).takeUnretainedValue()
+            context.onCodecAudit(audit)
+        }
 
-        guard let session = hd60s_stream_create(callbacks) else {
+        let config = HD60SStreamConfig(
+            transportMode: useUSBBulk ? HD60S_TRANSPORT_BULK : HD60S_TRANSPORT_ISOC,
+            audioInput: initialAudioInput.cValue
+        )
+        guard let session = hd60s_stream_create_with_config(callbacks, config) else {
             throw ProbeFailure("No se pudo iniciar la sesión de captura.")
         }
 
@@ -185,6 +285,8 @@ final class CaptureProbe: Operation, @unchecked Sendable {
             throw ProbeFailure("Capturadora no encontrada.")
         case HD60S_STREAM_BUSY:
             throw ProbeFailure("Capturadora ocupada.")
+        case HD60S_STREAM_USB2_LIMITED:
+            throw ProbeFailure("⚠️ Enlace USB 2.0 detectado: la HD60 S requiere un puerto y cable USB 3.0 SuperSpeed.")
         case HD60S_STREAM_ERROR:
             throw ProbeFailure("No se recibió vídeo y audio de la HD60 S.")
         default:
@@ -192,6 +294,83 @@ final class CaptureProbe: Operation, @unchecked Sendable {
         }
     }
     #endif
+
+    private static func parseDeviceInfo(from output: String) -> ParsedUSBDeviceInfo? {
+        guard let line = output.split(separator: "\n").last(where: { $0.hasPrefix("recapture-device=") }) else {
+            return nil
+        }
+        let payload = line.dropFirst("recapture-device=".count)
+        var info = ParsedUSBDeviceInfo()
+        for pair in payload.split(separator: ",") {
+            let kv = pair.split(separator: ":", maxSplits: 1)
+            guard kv.count == 2 else { continue }
+            let key = kv[0]
+            let val = String(kv[1])
+            switch key {
+            case "vid": info.vendorId = UInt16(val.replacingOccurrences(of: "0x", with: ""), radix: 16) ?? 0x0FD9
+            case "pid": info.productId = UInt16(val.replacingOccurrences(of: "0x", with: ""), radix: 16) ?? 0
+            case "gen": info.generation = Int(val) ?? 0
+            case "rx": info.rxChip = val
+            case "speed": info.speed = Int(val) ?? -1
+            default: break
+            }
+        }
+        return info
+    }
+
+    private static func parseUSBStats(from output: String) -> ParsedUSBStats? {
+        guard let line = output.split(separator: "\n").last(where: { $0.hasPrefix("recapture-usb-stats=") }) else {
+            return nil
+        }
+        let payload = line.dropFirst("recapture-usb-stats=".count)
+        var stats = ParsedUSBStats()
+        for pair in payload.split(separator: ",") {
+            let kv = pair.split(separator: ":", maxSplits: 1)
+            guard kv.count == 2 else { continue }
+            let key = kv[0]
+            let val = String(kv[1])
+            switch key {
+            case "mode": stats.mode = val
+            case "alt": stats.alt = Int(val) ?? 2
+            case "transfers": stats.transfers = UInt64(val) ?? 0
+            case "errors": stats.errors = UInt64(val) ?? 0
+            case "bytes": stats.bytes = UInt64(val) ?? 0
+            default: break
+            }
+        }
+        return stats
+    }
+
+    private static func formatProbeUSBDiagnostic(device: ParsedUSBDeviceInfo?, stats: ParsedUSBStats?, useBulk: Bool) -> String {
+        var lines: [String] = []
+        if let device, device.productId != 0 {
+            let vidHex = String(format: "0x%04X", device.vendorId)
+            let pidHex = String(format: "0x%04X", device.productId)
+            lines.append("Dispositivo: Elgato HD60 S (VID \(vidHex) · PID \(pidHex))")
+            lines.append("Generación: \(device.generationLabel)")
+            if device.speed >= 0 && !device.isSuperSpeed {
+                lines.append("⚠️ ALERTA USB 2.0: Velocidad negociada \(device.speedLabel). Usa un cable y puerto USB 3.0 SuperSpeed.")
+            } else {
+                lines.append("Velocidad física USB: \(device.speedLabel)")
+            }
+        } else {
+            lines.append("Dispositivo: Elgato HD60 S (VID 0x0FD9)")
+        }
+
+        if let stats {
+            let modeLabel = (stats.mode == "bulk" || stats.alt == 4)
+                ? "Bulk (interfaz alt 4 · corrección de errores)"
+                : "Isócrono (interfaz alt \(stats.alt))"
+            lines.append("Transporte activo: \(modeLabel)")
+            lines.append("Transferencias USB: \(stats.transfers) · Errores USB: \(stats.errors)")
+        } else {
+            let modeLabel = useBulk
+                ? "Bulk (interfaz alt 4 · corrección de errores)"
+                : "Isócrono (interfaz alt 2)"
+            lines.append("Transporte configurado: \(modeLabel)")
+        }
+        return lines.joined(separator: "\n")
+    }
 
     private func capture() throws {
         guard let resources = Bundle.main.resourceURL else {
@@ -220,11 +399,28 @@ final class CaptureProbe: Operation, @unchecked Sendable {
         func failureMessage(_ output: String) -> String {
             if output.contains("recapture-status=missing") { return "Capturadora no encontrada." }
             if output.contains("recapture-status=busy") { return "Capturadora ocupada." }
+            if output.contains("recapture-status=usb2") {
+                return "⚠️ Enlace USB 2.0 detectado: la HD60 S requiere un cable y puerto USB 3.0 SuperSpeed."
+            }
             return "No se puede iniciar la captura."
         }
         func diagnostic() -> String {
             autoreleasepool { (try? String(contentsOf: logURL, encoding: .utf8)) ?? "" }
         }
+
+        #if VIEWER
+        if skipBringupIfAwake, let video {
+            report("Conmutando transporte USB…")
+            do {
+                try runViewerStream(mailbox: video)
+                return
+            } catch let failure as ProbeFailure where
+                failure.errorDescription == "No se recibió vídeo y audio de la HD60 S." {
+                guard !isCancelled else { return }
+                report("Inicializando la HD60 S…")
+            }
+        }
+        #endif
 
         let initialize = Process()
         initialize.executableURL = tools.appendingPathComponent("start")
@@ -245,9 +441,14 @@ final class CaptureProbe: Operation, @unchecked Sendable {
         }
         initialize.waitUntilExit()
         guard !isCancelled else { return }
+        let initOutput = diagnostic()
+        let parsedInitDevice = Self.parseDeviceInfo(from: initOutput)
+        if let parsedInitDevice, parsedInitDevice.speed >= 0 && !parsedInitDevice.isSuperSpeed {
+            let usbHeader = Self.formatProbeUSBDiagnostic(device: parsedInitDevice, stats: nil, useBulk: useUSBBulk)
+            throw ProbeFailure("⚠️ Enlace USB 2.0 detectado: conecta la HD60 S a un puerto USB 3.0 SuperSpeed.\n\n" + usbHeader)
+        }
         guard initialize.terminationStatus == 0 else {
-            let output = diagnostic()
-            throw ProbeFailure(failureMessage(output) + "\n\n" + output)
+            throw ProbeFailure(failureMessage(initOutput) + "\n\n" + initOutput)
         }
 
         #if VIEWER
@@ -258,13 +459,14 @@ final class CaptureProbe: Operation, @unchecked Sendable {
         }
         #endif
 
-        report(seconds == 0 ? "Abriendo el vídeo…" : "Capturando vídeo y audio durante \(seconds) s…")
+        let transportTitle = useUSBBulk ? "Bulk" : "Isócrono"
+        report(seconds == 0 ? "Abriendo el vídeo (\(transportTitle))…" : "Capturando vídeo y audio (\(transportTitle)) durante \(seconds) s…")
         let raw = Pipe()
         let stream = Process()
         stream.executableURL = tools.appendingPathComponent("start")
         stream.currentDirectoryURL = tools
         // Keep the driver's stdout diagnostics separate from the raw stream.
-        stream.arguments = ["stream", String(seconds), "/dev/fd/2", "--exclusive", "--report-hdmi"]
+        stream.arguments = ["stream", String(seconds), "/dev/fd/2", "--exclusive", "--report-hdmi", "--alt", useUSBBulk ? "4" : "2"]
         stream.standardOutput = log
         stream.standardError = raw
 
@@ -293,10 +495,11 @@ final class CaptureProbe: Operation, @unchecked Sendable {
                 case "recapture-status=locked": lastStatus = "Señal HDMI activa"
                 case "recapture-status=unlocked": lastStatus = "Sin señal HDMI"
                 case "recapture-status=missing": lastStatus = "Capturadora no encontrada"
+                case "recapture-status=usb2": lastStatus = "⚠️ Enlace USB 2.0 detectado (se requiere USB 3.0 SuperSpeed)"
                 case "recapture-status=unknown": lastStatus = "Estado HDMI no disponible"
                 default: continue
                 }
-                if status == "recapture-status=missing" && stream.isRunning {
+                if (status == "recapture-status=missing" || status == "recapture-status=usb2") && stream.isRunning {
                     stream.terminate()
                 }
                 let elapsed = ProcessInfo.processInfo.systemUptime - started
@@ -310,18 +513,22 @@ final class CaptureProbe: Operation, @unchecked Sendable {
         demux.waitUntilExit()
         guard !isCancelled else { return }
         let output = diagnostic()
+        let parsedDevice = Self.parseDeviceInfo(from: output) ?? parsedInitDevice
+        let parsedStats = Self.parseUSBStats(from: output)
+        let usbSummary = Self.formatProbeUSBDiagnostic(device: parsedDevice, stats: parsedStats, useBulk: useUSBBulk)
         let summary = output.split(separator: "\n").first { $0.hasPrefix("demux:") }
         let counts = summary?.split(separator: ",") ?? []
         let frames = counts.dropFirst().first?.split(separator: " ").first.flatMap { Int($0) } ?? 0
         let samples = summary?.firstMatch(of: /\(([0-9]+) samples\)/).flatMap { Int($0.1) } ?? 0
         guard !output.contains("recapture-status=missing"),
+              !output.contains("recapture-status=usb2"),
               stream.terminationStatus == 0, demux.terminationStatus == 0,
               frames > 0, samples > 0, let summary else {
-            let message = output.contains("recapture-status=missing") || stream.terminationStatus != 0
+            let message = output.contains("recapture-status=missing") || output.contains("recapture-status=usb2") || stream.terminationStatus != 0
                 ? failureMessage(output) : "No se recibió vídeo y audio de la HD60 S."
-            throw ProbeFailure(message + "\n\n" + output)
+            throw ProbeFailure(message + "\n\n" + usbSummary + "\n\n" + output)
         }
-        report("Captura completada.\n\n" + summary + "\n" + lastStatus)
+        report("Captura completada.\n\n" + usbSummary + "\n\n" + summary + "\n" + lastStatus)
     }
 }
 
@@ -693,6 +900,8 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var saveGeometryTask: Task<Void, Never>?
     private var cursorHidden = false
     private var isFloatingBarMenuOpen = false
+    private var trackedMenuIDs = Set<ObjectIdentifier>()
+    private var isAnyMenuOpen: Bool { isFloatingBarMenuOpen || !trackedMenuIDs.isEmpty }
     private var retryTask: Task<Void, Never>?
     private var keyEventMonitor: Any?
     private weak var videoView: ViewerVideoView?
@@ -705,6 +914,15 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var volume = ViewerPreferences.volume
     private var isMuted = ViewerPreferences.isMuted
     private var preferredAudioOutputUID = ViewerPreferences.audioOutputDeviceUID
+    private var isUSBBulkEnabled: Bool = {
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("--usb-bulk") { return true }
+        if args.contains("--usb-isoc") { return false }
+        return ViewerPreferences.isUSBBulkEnabled
+    }()
+    private var hd60sAudioInput = ViewerPreferences.hd60sAudioInput
+    private var latestDiagnostics = HD60SUSBDiagnostics()
+    private weak var activeProbe: CaptureProbe?
     private var transitioningFullscreen = false
     private var transitioningWindowMode = false
     private var pendingMiniMonitorAfterFullscreenExit = false
@@ -718,6 +936,9 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private weak var hudMenuItem: NSMenuItem?
     private weak var muteMenuItem: NSMenuItem?
     private weak var audioOutputSubmenu: NSMenu?
+    private weak var audioInputHDMIMenuItem: NSMenuItem?
+    private weak var audioInputAnalogMenuItem: NSMenuItem?
+    private weak var usbBulkMenuItem: NSMenuItem?
     private weak var directLowLatencyMenuItem: NSMenuItem?
     private weak var efficiencyMenuItem: NSMenuItem?
     private weak var lowLatencyMenuItem: NSMenuItem?
@@ -729,6 +950,7 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 #endif
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        queue.maxConcurrentOperationCount = 1
 #if VIEWER
         window.title = "ReCapture"
         window.delegate = self
@@ -841,9 +1063,11 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         controls.setVolume(volume, muted: isMuted, audioEnabled: audio != nil)
         controls.setMiniMonitorActive(isMiniMonitorMode)
         controls.setHUDActive(hudVisible)
+        controls.updateHD60SAudioInput(available: false, mode: hd60sAudioInput)
         controls.onToggleMute = { [weak self] in self?.toggleMute() }
         controls.onVolumeChanged = { [weak self] newValue in self?.applyVolumeFromSlider(newValue) }
         controls.onSelectAudioOutputDevice = { [weak self] uid in self?.selectAudioOutputDevice(uid: uid) }
+        controls.onToggleHD60SAudioInput = { [weak self] in self?.toggleHD60SAudioInput() }
         controls.onMenuTrackingChanged = { [weak self] open in self?.setFloatingBarMenuOpen(open) }
         controls.onToggleMiniMonitor = { [weak self] in self?.toggleMiniMonitor() }
         controls.onToggleHUD = { [weak self] in self?.toggleHUD() }
@@ -939,6 +1163,14 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         updateViewerMenuStates()
         updateHUDRefreshLoop()
+        NotificationCenter.default.addObserver(self,
+                                               selector: #selector(menuDidBeginTracking(_:)),
+                                               name: NSMenu.didBeginTrackingNotification,
+                                               object: nil)
+        NotificationCenter.default.addObserver(self,
+                                               selector: #selector(menuDidEndTracking(_:)),
+                                               name: NSMenu.didEndTrackingNotification,
+                                               object: nil)
         runProbe()
         return
 #else
@@ -1068,6 +1300,16 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         lowLatencyItem.target = self
         lowLatencyMenuItem = lowLatencyItem
 
+        viewMenu.addItem(.separator())
+        let advParent = NSMenuItem(title: "Avanzado (HD60 S)", action: nil, keyEquivalent: "")
+        let advMenu = NSMenu(title: "Avanzado (HD60 S)")
+        let bulkItem = advMenu.addItem(withTitle: "Modo USB Bulk (corrección de errores)",
+                                       action: #selector(toggleUSBBulkMode), keyEquivalent: "")
+        bulkItem.target = self
+        usbBulkMenuItem = bulkItem
+        advParent.submenu = advMenu
+        viewMenu.addItem(advParent)
+
         viewItem.submenu = viewMenu
         menu.addItem(viewItem)
 
@@ -1094,6 +1336,30 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         outputParent.submenu = outputMenu
         audioMenu.addItem(outputParent)
         audioOutputSubmenu = outputMenu
+
+        let inputParent = NSMenuItem(title: "Entrada de audio (HD60 S)", action: nil, keyEquivalent: "")
+        let inputMenu = NSMenu(title: "Entrada de audio (HD60 S)")
+        let hdmiInputItem = inputMenu.addItem(
+            withTitle: HD60SAudioInputMode.hdmi.title,
+            action: #selector(selectHD60SAudioInputFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        hdmiInputItem.target = self
+        hdmiInputItem.representedObject = HD60SAudioInputMode.hdmi.rawValue
+        audioInputHDMIMenuItem = hdmiInputItem
+
+        let analogInputItem = inputMenu.addItem(
+            withTitle: HD60SAudioInputMode.analog35mm.title,
+            action: #selector(selectHD60SAudioInputFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        analogInputItem.target = self
+        analogInputItem.representedObject = HD60SAudioInputMode.analog35mm.rawValue
+        audioInputAnalogMenuItem = analogInputItem
+
+        inputParent.submenu = inputMenu
+        audioMenu.addItem(inputParent)
+
         audioItem.submenu = audioMenu
         menu.addItem(audioItem)
 
@@ -1138,6 +1404,28 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mute.target = self
         mute.state = isMuted ? .on : .off
 
+        let inputParent = NSMenuItem(title: "Entrada de audio (HD60 S)", action: nil, keyEquivalent: "")
+        let inputMenu = NSMenu()
+        let inputAvailable = latestDiagnostics.connected && latestDiagnostics.analogSupported
+        for mode in HD60SAudioInputMode.allCases {
+            let item = inputMenu.addItem(
+                withTitle: mode.title,
+                action: #selector(selectHD60SAudioInputFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = (mode == hd60sAudioInput) ? .on : .off
+            item.isEnabled = inputAvailable
+        }
+        inputParent.submenu = inputMenu
+        menu.addItem(inputParent)
+
+        let bulk = menu.addItem(withTitle: "Modo USB Bulk (corrección de errores)",
+                                action: #selector(toggleUSBBulkMode), keyEquivalent: "")
+        bulk.target = self
+        bulk.state = isUSBBulkEnabled ? .on : .off
+
         let hud = menu.addItem(withTitle: "Mostrar HUD técnico", action: #selector(toggleHUD), keyEquivalent: "")
         hud.target = self
         hud.state = hudVisible ? .on : .off
@@ -1159,6 +1447,13 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         hudMenuItem?.state = hudVisible ? .on : .off
         muteMenuItem?.state = isMuted ? .on : .off
+        usbBulkMenuItem?.state = isUSBBulkEnabled ? .on : .off
+        let inputAvailable = latestDiagnostics.connected && latestDiagnostics.analogSupported
+        audioInputHDMIMenuItem?.isEnabled = inputAvailable
+        audioInputAnalogMenuItem?.isEnabled = inputAvailable
+        audioInputHDMIMenuItem?.state = (hd60sAudioInput == .hdmi) ? .on : .off
+        audioInputAnalogMenuItem?.state = (hd60sAudioInput == .analog35mm) ? .on : .off
+        floatingBar?.updateHD60SAudioInput(available: inputAvailable, mode: hd60sAudioInput)
         updatePacingMenuState()
     }
 
@@ -1210,6 +1505,62 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         floatingBar?.setHUDActive(hudVisible)
         updateViewerMenuStates()
         updateHUDRefreshLoop()
+    }
+
+    @objc private func toggleUSBBulkMode() {
+        isUSBBulkEnabled.toggle()
+        ViewerPreferences.isUSBBulkEnabled = isUSBBulkEnabled
+        updateViewerMenuStates()
+        Logger(subsystem: "com.techgallo.recapture.viewer", category: "usb")
+            .notice("Transporte HD60 S seleccionado: \(self.isUSBBulkEnabled ? "Bulk (alt 4)" : "Isócrono (alt 2)", privacy: .public).")
+        restartCaptureForTransportChange()
+    }
+
+    private func restartCaptureForTransportChange() {
+        retryTask?.cancel()
+        retryTask = nil
+        activeProbe?.cancel()
+        activeProbe = nil
+        mailbox?.clear()
+        startProbeSession(skipBringupIfAwake: true)
+    }
+
+    private func setHD60SAudioInput(_ mode: HD60SAudioInputMode) {
+        hd60sAudioInput = mode
+        ViewerPreferences.hd60sAudioInput = mode
+        activeProbe?.setAudioInput(mode)
+        updateViewerMenuStates()
+    }
+
+    private func toggleHD60SAudioInput() {
+        setHD60SAudioInput(hd60sAudioInput == .hdmi ? .analog35mm : .hdmi)
+        showVolumeControls()
+    }
+
+    @objc private func selectHD60SAudioInputFromMenu(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = HD60SAudioInputMode(rawValue: raw) else { return }
+        setHD60SAudioInput(mode)
+    }
+
+    private func applyDiagnosticsUpdate(_ diagnostics: HD60SUSBDiagnostics) {
+        latestDiagnostics = diagnostics
+        updateViewerMenuStates()
+    }
+
+    private func handleCodecAudit(_ audit: HD60SCodecAudit) {
+        let modeName = (audit.appliedInput == UInt8(HD60S_AUDIO_INPUT_ANALOG_35MM.rawValue))
+            ? "Analógica 3,5 mm (Chat Link)"
+            : "Audio HDMI"
+        let chipHex = String(format: "0x%02X", audit.chipId)
+        let r04 = String(format: "0x%02X", audit.reg04)
+        let r07 = String(format: "0x%02X", audit.reg07)
+        let r0E = String(format: "0x%02X", audit.reg0E)
+        let r0F = String(format: "0x%02X", audit.reg0F)
+        let r10 = String(format: "0x%02X", audit.reg10)
+        let r11 = String(format: "0x%02X", audit.reg11)
+        Logger(subsystem: "com.techgallo.recapture.viewer", category: "audio")
+            .notice("CS42L51 Chip_ID=\(chipHex, privacy: .public) entrada=\(modeName, privacy: .public) verificado=\(audit.verified, privacy: .public) lectura[04=\(r04, privacy: .public) 07=\(r07, privacy: .public) 0E=\(r0E, privacy: .public) 0F=\(r0F, privacy: .public) 10=\(r10, privacy: .public) 11=\(r11, privacy: .public)]")
     }
 
     private func applyAudioOutputState(_ state: AudioOutputState) {
@@ -1732,9 +2083,28 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func hideVolumeControls() {
-        guard !isFloatingBarMenuOpen else { return }
+    @objc private func menuDidBeginTracking(_ notification: Notification) {
+        if let menu = notification.object as? NSMenu {
+            trackedMenuIDs.insert(ObjectIdentifier(menu))
+        }
+        restoreCursor()
+        hideControlsTask?.cancel()
+        hideControlsTask = nil
+    }
+
+    @objc private func menuDidEndTracking(_ notification: Notification) {
+        if let menu = notification.object as? NSMenu {
+            trackedMenuIDs.remove(ObjectIdentifier(menu))
+        }
+        if !isAnyMenuOpen && floatingBar?.isHidden == false {
+            showVolumeControls()
+        }
+    }
+
+    private func hideVolumeControls(force: Bool = false) {
+        guard force || !isAnyMenuOpen else { return }
         floatingBar?.isHidden = true
+        guard !isAnyMenuOpen else { return }
         let host = activeWindow
         guard !cursorHidden, host.isKeyWindow, host.attachedSheet == nil,
               NSApp.modalWindow == nil,
@@ -1750,7 +2120,7 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         floatingBar?.isHidden = false
         hideControlsTask?.cancel()
         hideControlsTask = nil
-        guard !isFloatingBarMenuOpen else { return }
+        guard !isAnyMenuOpen else { return }
         hideControlsTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(3)) }
             catch { return }
@@ -1764,8 +2134,42 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             showVolumeControls()
         } else {
             hideControlsTask?.cancel()
-            hideVolumeControls()
+            hideVolumeControls(force: true)
         }
+    }
+
+    private func formattedUSBDiagnosticsText(_ diag: HD60SUSBDiagnostics) -> String {
+        guard diag.connected && diag.productId != 0 else {
+            let configuredMode = isUSBBulkEnabled ? "Bulk (alt 4)" : "Isócrono (alt 2)"
+            return "Diagnóstico USB (HD60 S)\n• Estado: no conectada (transporte configurado: \(configuredMode))"
+        }
+        let vidHex = String(format: "0x%04X", diag.vendorId)
+        let pidHex = String(format: "0x%04X", diag.productId)
+        let genText = (diag.generation == 2) ? "Gen 2 IT6802E" : "Gen 1 MST3367"
+        let speedText: String
+        switch diag.usbSpeed {
+        case 0: speedText = "Low Speed (USB 1.0)"
+        case 1: speedText = "Full Speed (USB 1.1)"
+        case 2: speedText = "High Speed (USB 2.0)"
+        case 3: speedText = "SuperSpeed (USB 3.0)"
+        case 4: speedText = "SuperSpeed+ (USB 3.1/3.2)"
+        default: speedText = "Desconocida"
+        }
+        let speedAlert = diag.usbSpeed < 3 ? " ⚠️ ALERTA: enlace USB 2.0 (se requiere USB 3.0 SuperSpeed)" : ""
+        let modeText = (diag.transportMode == UInt8(HD60S_TRANSPORT_BULK.rawValue))
+            ? "Bulk (interfaz alt \(diag.altInterface))"
+            : "Isócrono (interfaz alt \(diag.altInterface))"
+        let audioInText = diag.analogSupported
+            ? HD60SAudioInputMode(cValue: diag.audioInput).title
+            : "Audio HDMI (códec 3,5 mm no detectado)"
+        return """
+        Diagnóstico USB (HD60 S)
+        • Dispositivo: VID \(vidHex) · PID \(pidHex) (\(genText))
+        • Velocidad USB: \(speedText)\(speedAlert)
+        • Transporte activo: \(modeText)
+        • Entrada de audio: \(audioInText)
+        • Transferencias USB: \(diag.transferCount) · Errores: \(diag.errorCount)
+        """
     }
 
     @objc private func showInformation() {
@@ -1776,11 +2180,18 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let name = metadata.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "ReCapture"
         let version = metadata.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
         let copyright = metadata.object(forInfoDictionaryKey: "NSHumanReadableCopyright") as? String ?? ""
+        let diagnostics = activeProbe?.currentDiagnostics() ?? latestDiagnostics
+        let usbBlock = formattedUSBDiagnosticsText(diagnostics)
         let alert = NSAlert()
+        if diagnostics.connected && diagnostics.usbSpeed < 3 {
+            alert.alertStyle = .warning
+        }
         alert.messageText = name
         alert.informativeText = """
         Versión \(version)
         \(copyright)
+
+        \(usbBlock)
 
         ⌘T / ⌘⇧P · Alternar minimonitor flotante
         ⌘F / Doble clic · Alternar pantalla completa
@@ -1806,18 +2217,35 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
 #endif
 
     @objc private func runProbe() {
+        startProbeSession(skipBringupIfAwake: false)
+    }
+
+    private func startProbeSession(skipBringupIfAwake: Bool) {
         retry.isEnabled = false
         output.string = "Inicializando la HD60 S…"
 #if VIEWER
         setViewerSignal(false)
         let probe = CaptureProbe(
             seconds: 0,
+            useUSBBulk: isUSBBulkEnabled,
+            initialAudioInput: hd60sAudioInput,
+            skipBringupIfAwake: skipBringupIfAwake,
             video: mailbox,
             renderer: renderer,
             audio: audio,
             onFormatChanged: { [weak self] format in
                 DispatchQueue.main.async {
                     self?.applyVideoFormatChange(format)
+                }
+            },
+            onDiagnosticsChanged: { [weak self] diagnostics in
+                DispatchQueue.main.async {
+                    self?.applyDiagnosticsUpdate(diagnostics)
+                }
+            },
+            onCodecAudit: { [weak self] audit in
+                DispatchQueue.main.async {
+                    self?.handleCodecAudit(audit)
                 }
             }
         ) { [weak self] message in
@@ -1831,10 +2259,13 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 logger.notice("\(logLine, privacy: .public)")
             }
         }
+        activeProbe = probe
 #else
-        let arguments = ProcessInfo.processInfo.arguments
-        let duration = min(max(arguments.dropFirst().first.flatMap(Int.init) ?? 4, 2), 120)
-        let probe = CaptureProbe(seconds: duration, video: nil, audio: nil) { [weak self] message in
+        let arguments = ProcessInfo.processInfo.arguments.dropFirst()
+        let useBulk = arguments.contains("--usb-bulk")
+        let durationArg = arguments.first(where: { !$0.hasPrefix("-") }).flatMap(Int.init) ?? 4
+        let duration = min(max(durationArg, 2), 120)
+        let probe = CaptureProbe(seconds: duration, useUSBBulk: useBulk, video: nil, audio: nil) { [weak self] message in
             DispatchQueue.main.async {
                 self?.output.string = message
                 let logger = Logger(subsystem: "com.techgallo.recapture.probe", category: "capture")
@@ -1851,7 +2282,10 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 } else {
                     self.retry.isEnabled = true
 #if VIEWER
-                    self.scheduleCaptureRetry()
+                    if self.activeProbe === probe {
+                        self.activeProbe = nil
+                        self.scheduleCaptureRetry()
+                    }
 #endif
                 }
             }
@@ -1887,6 +2321,9 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         restoreCursor()
         if let keyEventMonitor { NSEvent.removeMonitor(keyEventMonitor) }
         keyEventMonitor = nil
+        NotificationCenter.default.removeObserver(self, name: NSMenu.didBeginTrackingNotification, object: nil)
+        NotificationCenter.default.removeObserver(self, name: NSMenu.didEndTrackingNotification, object: nil)
+        trackedMenuIDs.removeAll()
 #endif
         guard !retry.isEnabled else { return .terminateNow }
         quitting = true
