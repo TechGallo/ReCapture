@@ -446,6 +446,8 @@ final class PointerTrackingView: NSView {
 
 @MainActor
 private final class PowerAssertionController {
+    var onVideoFeedActiveChanged: ((Bool) -> Void)?
+
     private let mailbox: LatestFrameMailbox
     private let logger = Logger(subsystem: "com.techgallo.recapture.viewer", category: "power")
     private let releaseDelaySeconds: CFTimeInterval = 10.0
@@ -454,8 +456,11 @@ private final class PowerAssertionController {
     private var assertionID = IOPMAssertionID(kIOPMNullAssertionID)
     private var releaseTask: Task<Void, Never>?
     private var watchdogTask: Task<Void, Never>?
+    private var videoTimeoutWatchdogTask: Task<Void, Never>?
     private var signalActive = false
     private var windowVisible = false
+    private var videoFeedActive = false
+    private var signalActivatedAt: CFTimeInterval = 0
     private var stopped = false
 
     init(mailbox: LatestFrameMailbox) {
@@ -472,13 +477,29 @@ private final class PowerAssertionController {
 
     func update(signalActive: Bool, windowVisible: Bool) {
         guard !stopped else { return }
+        let signalChanged = self.signalActive != signalActive
         self.signalActive = signalActive
         self.windowVisible = windowVisible
+        if signalChanged {
+            if signalActive {
+                signalActivatedAt = CACurrentMediaTime()
+                setVideoFeedActive(true)
+                startVideoTimeoutWatchdog()
+            } else {
+                videoTimeoutWatchdogTask?.cancel()
+                videoTimeoutWatchdogTask = nil
+                setVideoFeedActive(false)
+            }
+        }
         evaluate()
     }
 
     func handleValidFrameArrived() {
         guard !stopped else { return }
+        if signalActive && !videoFeedActive {
+            setVideoFeedActive(true)
+            startVideoTimeoutWatchdog()
+        }
         evaluate()
     }
 
@@ -488,7 +509,39 @@ private final class PowerAssertionController {
         releaseTask = nil
         watchdogTask?.cancel()
         watchdogTask = nil
+        videoTimeoutWatchdogTask?.cancel()
+        videoTimeoutWatchdogTask = nil
+        videoFeedActive = false
+        onVideoFeedActiveChanged = nil
         releaseAssertionNow(reason: "cierre de aplicación")
+    }
+
+    private func setVideoFeedActive(_ active: Bool) {
+        guard videoFeedActive != active else { return }
+        videoFeedActive = active
+        onVideoFeedActiveChanged?(active)
+    }
+
+    private func startVideoTimeoutWatchdog() {
+        videoTimeoutWatchdogTask?.cancel()
+        videoTimeoutWatchdogTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(2))
+                } catch {
+                    return
+                }
+                guard let self, !self.stopped, self.signalActive, self.videoFeedActive else { return }
+                let now = CACurrentMediaTime()
+                if !self.mailbox.hasRecentValidFrame(within: self.releaseDelaySeconds, now: now)
+                    && (now - self.signalActivatedAt) >= self.releaseDelaySeconds {
+                    self.mailbox.armFrameActivityNotification()
+                    self.videoTimeoutWatchdogTask = nil
+                    self.setVideoFeedActive(false)
+                    return
+                }
+            }
+        }
     }
 
     private func evaluate() {
@@ -639,6 +692,7 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var hudRefreshTask: Task<Void, Never>?
     private var saveGeometryTask: Task<Void, Never>?
     private var cursorHidden = false
+    private var isFloatingBarMenuOpen = false
     private var retryTask: Task<Void, Never>?
     private var keyEventMonitor: Any?
     private weak var videoView: ViewerVideoView?
@@ -650,6 +704,7 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var hudVisible = ViewerPreferences.isHUDVisible
     private var volume = ViewerPreferences.volume
     private var isMuted = ViewerPreferences.isMuted
+    private var preferredAudioOutputUID = ViewerPreferences.audioOutputDeviceUID
     private var transitioningFullscreen = false
     private var transitioningWindowMode = false
     private var pendingMiniMonitorAfterFullscreenExit = false
@@ -662,6 +717,7 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var aspectRatioMenuItems: [AspectRatioMode: NSMenuItem] = [:]
     private weak var hudMenuItem: NSMenuItem?
     private weak var muteMenuItem: NSMenuItem?
+    private weak var audioOutputSubmenu: NSMenu?
     private weak var directLowLatencyMenuItem: NSMenuItem?
     private weak var efficiencyMenuItem: NSMenuItem?
     private weak var lowLatencyMenuItem: NSMenuItem?
@@ -742,6 +798,9 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let createdMailbox = LatestFrameMailbox()
             self.mailbox = createdMailbox
             let controller = PowerAssertionController(mailbox: createdMailbox)
+            controller.onVideoFeedActiveChanged = { [weak self] active in
+                self?.audio?.setVideoFeedActive(active)
+            }
             self.powerController = controller
             createdMailbox.setValidFrameActivityHandler { [weak controller] in
                 DispatchQueue.main.async {
@@ -761,9 +820,16 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         do {
-            let playback = try AudioPlayback()
-            playback.setVolume(volume)
-            playback.setMuted(isMuted)
+            let playback = try AudioPlayback(
+                preferredDeviceUID: preferredAudioOutputUID,
+                initialVolume: volume,
+                initialMuted: isMuted
+            )
+            playback.onOutputStateChanged = { [weak self] state in
+                DispatchQueue.main.async {
+                    self?.applyAudioOutputState(state)
+                }
+            }
             audio = playback
         } catch {
             Logger(subsystem: "com.techgallo.recapture.viewer", category: "audio")
@@ -777,6 +843,8 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         controls.setHUDActive(hudVisible)
         controls.onToggleMute = { [weak self] in self?.toggleMute() }
         controls.onVolumeChanged = { [weak self] newValue in self?.applyVolumeFromSlider(newValue) }
+        controls.onSelectAudioOutputDevice = { [weak self] uid in self?.selectAudioOutputDevice(uid: uid) }
+        controls.onMenuTrackingChanged = { [weak self] open in self?.setFloatingBarMenuOpen(open) }
         controls.onToggleMiniMonitor = { [weak self] in self?.toggleMiniMonitor() }
         controls.onToggleHUD = { [weak self] in self?.toggleHUD() }
         controls.onShowInfo = { [weak self] in self?.showInformation() }
@@ -811,6 +879,9 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         rootContentView = content
 
         installViewerMenu()
+        if let initialAudioState = audio?.currentOutputState() {
+            applyAudioOutputState(initialAudioState)
+        }
         for child in [view, status, hud, controls] as [NSView] {
             content.addSubview(child)
             child.translatesAutoresizingMaskIntoConstraints = false
@@ -1018,8 +1089,11 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         volDownItem.target = self
 
         audioMenu.addItem(.separator())
-        let outputNote = audioMenu.addItem(withTitle: "Salida de audio: Sistema (AUHAL en Subfase 2.3)", action: nil, keyEquivalent: "")
-        outputNote.isEnabled = false
+        let outputParent = NSMenuItem(title: "Salida de audio", action: nil, keyEquivalent: "")
+        let outputMenu = NSMenu(title: "Salida de audio")
+        outputParent.submenu = outputMenu
+        audioMenu.addItem(outputParent)
+        audioOutputSubmenu = outputMenu
         audioItem.submenu = audioMenu
         menu.addItem(audioItem)
 
@@ -1136,6 +1210,70 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         floatingBar?.setHUDActive(hudVisible)
         updateViewerMenuStates()
         updateHUDRefreshLoop()
+    }
+
+    private func applyAudioOutputState(_ state: AudioOutputState) {
+        floatingBar?.updateAudioOutputDevices(
+            state.devices,
+            selectedUID: state.effectiveSelectedUID,
+            activeDeviceName: state.activeDeviceName,
+            isUsingFallback: state.isUsingFallback
+        )
+        rebuildAudioOutputMenu(for: state)
+    }
+
+    private func rebuildAudioOutputMenu(for state: AudioOutputState) {
+        guard let menu = audioOutputSubmenu else { return }
+        menu.removeAllItems()
+
+        let defaultSuffix = state.defaultDeviceName.map { " (\($0))" } ?? ""
+        let defaultItem = menu.addItem(
+            withTitle: "Predeterminado del sistema\(defaultSuffix)",
+            action: #selector(selectAudioOutputFromMenu(_:)),
+            keyEquivalent: ""
+        )
+        defaultItem.target = self
+        defaultItem.representedObject = ""
+        defaultItem.state = (state.preferredUID == nil) ? .on : .off
+
+        let physicalDevices = state.devices.filter { $0.uid != nil }
+        if !physicalDevices.isEmpty {
+            menu.addItem(.separator())
+            for device in physicalDevices {
+                guard let uid = device.uid else { continue }
+                let item = menu.addItem(
+                    withTitle: device.name,
+                    action: #selector(selectAudioOutputFromMenu(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = uid
+                item.state = (state.preferredUID == uid) ? .on : .off
+            }
+        }
+
+        if state.isUsingFallback {
+            menu.addItem(.separator())
+            let note = menu.addItem(
+                withTitle: "Dispositivo fijado desconectado · usando predeterminado",
+                action: nil,
+                keyEquivalent: ""
+            )
+            note.isEnabled = false
+        }
+    }
+
+    private func selectAudioOutputDevice(uid: String?) {
+        let normalized = (uid?.isEmpty == false) ? uid : nil
+        preferredAudioOutputUID = normalized
+        ViewerPreferences.audioOutputDeviceUID = normalized
+        audio?.selectOutputDevice(uid: normalized)
+        showVolumeControls()
+    }
+
+    @objc private func selectAudioOutputFromMenu(_ sender: NSMenuItem) {
+        let rawUID = sender.representedObject as? String
+        selectAudioOutputDevice(uid: rawUID)
     }
 
     @objc private func toggleMute() {
@@ -1582,7 +1720,20 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         cursorHidden = false
     }
 
+    private func setFloatingBarMenuOpen(_ open: Bool) {
+        isFloatingBarMenuOpen = open
+        if open {
+            restoreCursor()
+            hideControlsTask?.cancel()
+            hideControlsTask = nil
+            floatingBar?.isHidden = false
+        } else {
+            showVolumeControls()
+        }
+    }
+
     private func hideVolumeControls() {
+        guard !isFloatingBarMenuOpen else { return }
         floatingBar?.isHidden = true
         let host = activeWindow
         guard !cursorHidden, host.isKeyWindow, host.attachedSheet == nil,
@@ -1598,6 +1749,8 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         restoreCursor()
         floatingBar?.isHidden = false
         hideControlsTask?.cancel()
+        hideControlsTask = nil
+        guard !isFloatingBarMenuOpen else { return }
         hideControlsTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(3)) }
             catch { return }
@@ -1729,6 +1882,7 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hudRefreshTask?.cancel()
         saveGeometryTask?.cancel()
         renderer?.stop()
+        audio?.shutdown()
         powerController?.releaseImmediately()
         restoreCursor()
         if let keyEventMonitor { NSEvent.removeMonitor(keyEventMonitor) }

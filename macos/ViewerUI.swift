@@ -31,11 +31,6 @@ enum AspectRatioMode: String, CaseIterable, Sendable {
     }
 }
 
-struct AudioOutputDeviceDescriptor: Sendable, Equatable {
-    let uid: String?
-    let name: String
-}
-
 @MainActor
 enum ViewerPreferences {
     private static let defaults = UserDefaults.standard
@@ -47,6 +42,7 @@ enum ViewerPreferences {
         static let hudVisible = "HUDVisible"
         static let viewerVolume = "ViewerVolume"
         static let viewerMuted = "ViewerMuted"
+        static let audioOutputDeviceUID = "AudioOutputDeviceUID"
         static let standardWindowFrame = "StandardWindowFrame"
         static let standardWindowDisplayID = "StandardWindowDisplayID"
         static let miniMonitorFrame = "MiniMonitorFrame"
@@ -89,6 +85,22 @@ enum ViewerPreferences {
     static var isMuted: Bool {
         get { defaults.bool(forKey: Key.viewerMuted) }
         set { defaults.set(newValue, forKey: Key.viewerMuted) }
+    }
+
+    static var audioOutputDeviceUID: String? {
+        get {
+            guard let value = defaults.string(forKey: Key.audioOutputDeviceUID), !value.isEmpty else {
+                return nil
+            }
+            return value
+        }
+        set {
+            if let newValue, !newValue.isEmpty {
+                defaults.set(newValue, forKey: Key.audioOutputDeviceUID)
+            } else {
+                defaults.removeObject(forKey: Key.audioOutputDeviceUID)
+            }
+        }
     }
 
     static func screenDisplayID(for screen: NSScreen?) -> UInt32? {
@@ -350,10 +362,11 @@ final class MiniMonitorPanel: NSPanel {
     }
 }
 
-final class FloatingControlsBar: NSVisualEffectView {
+final class FloatingControlsBar: NSVisualEffectView, NSMenuDelegate {
     var onToggleMute: (() -> Void)?
     var onVolumeChanged: ((Float) -> Void)?
     var onSelectAudioOutputDevice: ((String?) -> Void)?
+    var onMenuTrackingChanged: ((Bool) -> Void)?
     var onToggleMiniMonitor: (() -> Void)?
     var onToggleHUD: (() -> Void)?
     var onShowInfo: (() -> Void)?
@@ -416,6 +429,7 @@ final class FloatingControlsBar: NSVisualEffectView {
         audioOutputPopup.font = .systemFont(ofSize: 11)
         audioOutputPopup.target = self
         audioOutputPopup.action = #selector(handleAudioOutputSelected(_:))
+        audioOutputPopup.menu?.delegate = self
         audioOutputPopup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         audioOutputPopup.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let popupMaxWidth = audioOutputPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 108)
@@ -525,19 +539,25 @@ final class FloatingControlsBar: NSVisualEffectView {
         hudButton.contentTintColor = active ? .controlAccentColor : .labelColor
     }
 
-    func updateAudioOutputDevices(_ devices: [AudioOutputDeviceDescriptor], selectedUID: String?) {
+    func updateAudioOutputDevices(
+        _ devices: [AudioOutputDeviceDescriptor],
+        selectedUID: String?,
+        activeDeviceName: String? = nil,
+        isUsingFallback: Bool = false
+    ) {
         audioOutputPopup.removeAllItems()
         if devices.isEmpty {
-            audioDevices = [AudioOutputDeviceDescriptor(uid: nil, name: "Sistema")]
-            audioOutputPopup.addItem(withTitle: "Sistema")
+            audioDevices = [AudioOutputDeviceDescriptor(uid: nil, name: "Predeterminado del sistema")]
+            audioOutputPopup.addItem(withTitle: "Predeterminado del sistema")
             audioOutputPopup.isEnabled = false
-            audioOutputPopup.toolTip = "Salida de audio del sistema · Selector AUHAL en Subfase 2.3"
+            audioOutputPopup.toolTip = "Sin dispositivos de salida de audio disponibles"
             return
         }
 
         audioDevices = devices
         for device in devices {
-            audioOutputPopup.addItem(withTitle: device.name)
+            let item = NSMenuItem(title: device.name, action: nil, keyEquivalent: "")
+            audioOutputPopup.menu?.addItem(item)
         }
         if let selectedUID, let index = devices.firstIndex(where: { $0.uid == selectedUID }) {
             audioOutputPopup.selectItem(at: index)
@@ -545,7 +565,13 @@ final class FloatingControlsBar: NSVisualEffectView {
             audioOutputPopup.selectItem(at: 0)
         }
         audioOutputPopup.isEnabled = true
-        audioOutputPopup.toolTip = "Dispositivo de salida de audio"
+        if isUsingFallback, let activeDeviceName {
+            audioOutputPopup.toolTip = "Dispositivo fijado desconectado · usando \(activeDeviceName)"
+        } else if let activeDeviceName {
+            audioOutputPopup.toolTip = "Salida de audio: \(activeDeviceName)"
+        } else {
+            audioOutputPopup.toolTip = "Dispositivo de salida de audio"
+        }
     }
 
     @objc private func handleMuteClicked() { onToggleMute?() }
@@ -563,6 +589,14 @@ final class FloatingControlsBar: NSVisualEffectView {
     @objc private func handlePinClicked() { onToggleMiniMonitor?() }
     @objc private func handleHUDClicked() { onToggleHUD?() }
     @objc private func handleInfoClicked() { onShowInfo?() }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        onMenuTrackingChanged?(true)
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        onMenuTrackingChanged?(false)
+    }
 }
 
 final class TechnicalHUDView: NSVisualEffectView {
