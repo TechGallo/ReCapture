@@ -16,7 +16,12 @@ float DipToPxF(float dip, float scale) {
 
 }  // namespace
 
-OverlayLayout ComputeOverlayLayout(uint32_t clientW, uint32_t clientH, UINT dpi, bool hudVisible) {
+OverlayLayout ComputeOverlayLayout(uint32_t clientW,
+                                   uint32_t clientH,
+                                   UINT dpi,
+                                   bool hudVisible,
+                                   bool audioInputAvailable,
+                                   bool usbSpeedWarning) {
     OverlayLayout layout{};
     const UINT safeDpi = dpi > 0 ? dpi : 96u;
     const float scale = static_cast<float>(safeDpi) / 96.0f;
@@ -30,13 +35,15 @@ OverlayLayout ComputeOverlayLayout(uint32_t clientW, uint32_t clientH, UINT dpi,
 
     const int logicalClientW = MulDiv(static_cast<int>(clientW), 96, static_cast<int>(safeDpi));
     const bool showAudio = (logicalClientW >= 420);
+    const bool showAudioInput = audioInputAvailable && (logicalClientW >= 420);
     layout.showAudioOutput = showAudio;
+    layout.showAudioInput = showAudioInput;
 
     constexpr int kPadX = 10;
     constexpr int kGap = 6;
     constexpr int kBtnSize = 28;
-    constexpr int kSliderW = 84;
-    constexpr int kAudioW = 118;
+    const int kSliderW = showAudioInput ? 78 : 84;
+    const int kAudioW = showAudioInput ? 98 : 118;
     constexpr int kBarH = 38;
     constexpr int kBottomMargin = 16;
 
@@ -44,6 +51,7 @@ OverlayLayout ComputeOverlayLayout(uint32_t clientW, uint32_t clientH, UINT dpi,
         + kBtnSize          // Mute
         + kGap + kSliderW   // Volume slider
         + (showAudio ? (kGap + kAudioW) : 0)
+        + (showAudioInput ? (kGap + kBtnSize) : 0)
         + kGap + kBtnSize   // Pin
         + kGap + kBtnSize   // HUD
         + kGap + kBtnSize   // Info
@@ -84,6 +92,11 @@ OverlayLayout ComputeOverlayLayout(uint32_t clientW, uint32_t clientH, UINT dpi,
             x += audioW + gap;
         }
 
+        if (showAudioInput) {
+            layout.audioInputBtn = OverlayRectF{x, btnTop, x + btnW, btnBottom};
+            x += btnW + gap;
+        }
+
         layout.pinBtn = OverlayRectF{x, btnTop, x + btnW, btnBottom};
         x += btnW + gap;
 
@@ -96,10 +109,10 @@ OverlayLayout ComputeOverlayLayout(uint32_t clientW, uint32_t clientH, UINT dpi,
         layout.fullscreenBtn = OverlayRectF{x, btnTop, x + btnW, btnBottom};
     }
 
-    if (hudVisible) {
+    if (hudVisible || usbSpeedWarning) {
         const int margin = DipToPx(12, safeDpi);
         const int hudH = DipToPx(28, safeDpi);
-        const int maxHudW = DipToPx(460, safeDpi);
+        const int maxHudW = DipToPx(520, safeDpi);
         const int availW = static_cast<int>(clientW) - margin * 2;
         if (availW >= DipToPx(160, safeDpi) && static_cast<int>(clientH) >= hudH + margin * 2) {
             layout.hudFits = true;
@@ -126,6 +139,7 @@ OverlayControlId HitTestFloatingBar(const OverlayLayout& layout, int clientX, in
     if (layout.muteBtn.Contains(lx, ly)) return OverlayControlId::Mute;
     if (layout.sliderHitRect.Contains(lx, ly)) return OverlayControlId::VolumeSlider;
     if (layout.showAudioOutput && layout.audioOutputBtn.Contains(lx, ly)) return OverlayControlId::AudioOutput;
+    if (layout.showAudioInput && layout.audioInputBtn.Contains(lx, ly)) return OverlayControlId::AudioInput;
     if (layout.pinBtn.Contains(lx, ly)) return OverlayControlId::PinMiniMonitor;
     if (layout.hudBtn.Contains(lx, ly)) return OverlayControlId::ToggleHud;
     if (layout.infoBtn.Contains(lx, ly)) return OverlayControlId::Info;

@@ -18,6 +18,7 @@
 #include "audio_output_contract.h"
 #include "d3d11_renderer.h"
 #include "dshow_sink.h"
+#include "hd60s_device.h"
 #include "overlay_layout.h"
 #include "resource.h"
 #include "viewer_prefs.h"
@@ -66,6 +67,8 @@ enum ContextMenuId : UINT {
     kMenuInfo = 1007,
     kMenuMute = 1008,
     kMenuAudioExclusive = 1009,
+    kMenuAudioInputHdmi = 1010,
+    kMenuAudioInputAnalog = 1011,
     kMenuAspectBase = 1100,   // + AspectRatioMode
     kMenuOpacityBase = 1200,  // + 40, 55, 70, 85, 100
     kMenuAudioDeviceBase = 1300,
@@ -89,7 +92,10 @@ ComPtr<T> Create(REFCLSID classId, const wchar_t* operation) {
     return object;
 }
 
-ComPtr<IBaseFilter> FindSource(REFCLSID category, const wchar_t* name) {
+ComPtr<IBaseFilter> FindSource(REFCLSID category, const wchar_t* name, std::wstring* outDevicePath = nullptr) {
+    if (outDevicePath) {
+        outDevicePath->clear();
+    }
     auto devices = Create<ICreateDevEnum>(CLSID_SystemDeviceEnum, L"Enumerar dispositivos");
     ComPtr<IEnumMoniker> sources;
     const HRESULT result = devices->CreateClassEnumerator(category, &sources, 0);
@@ -108,6 +114,15 @@ ComPtr<IBaseFilter> FindSource(REFCLSID category, const wchar_t* name) {
                 && friendlyName.vt == VT_BSTR && wcscmp(friendlyName.bstrVal, name) == 0;
             VariantClear(&friendlyName);
             if (matches) {
+                if (outDevicePath) {
+                    VARIANT devPath;
+                    VariantInit(&devPath);
+                    if (SUCCEEDED(properties->Read(L"DevicePath", &devPath, nullptr))
+                        && devPath.vt == VT_BSTR && devPath.bstrVal) {
+                        *outDevicePath = devPath.bstrVal;
+                    }
+                    VariantClear(&devPath);
+                }
                 ComPtr<IBaseFilter> filter;
                 Check(source->BindToObject(nullptr, nullptr, IID_PPV_ARGS(&filter)), name);
                 return filter;
@@ -301,15 +316,46 @@ struct Capture {
     ComPtr<IBaseFilter> videoSink;
     ComPtr<IBaseFilter> audioSink;
     ComPtr<IAMAnalogVideoDecoder> signalDecoder;
+    HD60SUsbDiagnostics usbDiagnostics{};
+    HD60SAudioInputController audioInputController;
 
     void Start(HWND window,
                LatestFrameMailbox& mailbox,
                D3D11Renderer& renderer,
                WasapiAudioEngine& audioController,
-               bool previewVideo) {
-        auto video = FindSource(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S");
+               bool previewVideo,
+               bool applyPersistedAudioInput,
+               HD60SAudioInput desiredAudioInput) {
+        std::wstring videoDevicePath;
+        auto video = FindSource(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S", &videoDevicePath);
         if (!video) {
             throw CaptureError{L"Game Capture HD60 S", HRESULT_FROM_WIN32(ERROR_NOT_FOUND)};
+        }
+        usbDiagnostics = QueryHD60SUsbDiagnostics(videoDevicePath);
+        audioInputController.Attach(video.Get());
+        usbDiagnostics.analogAudioSupported = audioInputController.IsSupported();
+        usbDiagnostics.analogAudioVerified = audioInputController.IsVerified();
+        usbDiagnostics.activeAudioInput = audioInputController.CurrentInput();
+        if (applyPersistedAudioInput && audioInputController.IsSupported()
+            && audioInputController.CurrentInput() != desiredAudioInput) {
+            if (audioInputController.SetInput(desiredAudioInput)) {
+                usbDiagnostics.activeAudioInput = audioInputController.CurrentInput();
+                usbDiagnostics.analogAudioVerified = audioInputController.IsVerified();
+            }
+        }
+        if (usbDiagnostics.connected) {
+            std::printf("USB HD60 S: VID=0x%04X PID=0x%04X (%ls), velocidad=%ls, entrada=%ls (IKsPropertySet=%d)\n",
+                        usbDiagnostics.vendorId,
+                        usbDiagnostics.productId,
+                        HD60SGenerationLabel(usbDiagnostics.generation),
+                        HD60SUsbSpeedLabel(usbDiagnostics.usbSpeed),
+                        HD60SAudioInputLabel(usbDiagnostics.activeAudioInput),
+                        usbDiagnostics.analogAudioSupported ? 1 : 0);
+            if (usbDiagnostics.IsSpeedBelowSuperSpeed()) {
+                std::fwprintf(stderr,
+                              L"ALERTA USB: HD60 S negoció %ls (se requiere USB 3.0 SuperSpeed).\n",
+                              HD60SUsbSpeedLabel(usbDiagnostics.usbSpeed));
+            }
         }
         auto audio = FindSource(CLSID_AudioInputDeviceCategory, L"Game Capture HD60 S Audio");
         if (!audio) {
@@ -391,6 +437,15 @@ struct Capture {
         std::puts("Reproduccion iniciada.");
     }
 
+    bool SetAudioInput(HD60SAudioInput mode) {
+        if (!audioInputController.SetInput(mode)) {
+            return false;
+        }
+        usbDiagnostics.activeAudioInput = audioInputController.CurrentInput();
+        usbDiagnostics.analogAudioVerified = audioInputController.IsVerified();
+        return true;
+    }
+
     void Stop(WasapiAudioEngine& audioController) {
         audioController.SetPlaybackActive(false);
         if (events) {
@@ -399,6 +454,9 @@ struct Capture {
         if (control) {
             control->Stop();
         }
+        audioInputController.Detach();
+        usbDiagnostics.analogAudioSupported = false;
+        usbDiagnostics.analogAudioVerified = false;
         audioSink.Reset();
         signalDecoder.Reset();
         videoSink.Reset();
@@ -411,6 +469,7 @@ struct Capture {
                      const D3D11Renderer& renderer,
                      const WasapiAudioEngine& audioController,
                      const PowerStateController& power,
+                     const wchar_t* linkStateLabel,
                      uint64_t drawn) const {
         const auto audio = audioController.GetTelemetry();
         const auto audioStatus = audioController.GetStatus();
@@ -465,6 +524,25 @@ struct Capture {
                     power.assertionActive ? "activo" : "liberado",
                     static_cast<unsigned long long>(power.acquireCount),
                     static_cast<unsigned long long>(power.releaseCount));
+        if (usbDiagnostics.connected) {
+            std::printf("Diagnostico USB HD60 S: VID=0x%04X, PID=0x%04X (%ls), velocidad=%ls, puerto=%u, controlador=%ls.\n",
+                        usbDiagnostics.vendorId,
+                        usbDiagnostics.productId,
+                        HD60SGenerationLabel(usbDiagnostics.generation),
+                        HD60SUsbSpeedLabel(usbDiagnostics.usbSpeed),
+                        usbDiagnostics.portNumber,
+                        usbDiagnostics.driverVersion.empty() ? L"CY3014.X64" : usbDiagnostics.driverVersion.c_str());
+            if (usbDiagnostics.IsSpeedBelowSuperSpeed()) {
+                std::puts("ALERTA USB: enlace USB 2.0 detectado (se requiere USB 3.0 SuperSpeed).");
+            }
+        } else {
+            std::puts("Diagnostico USB HD60 S: capturadora no detectada en el bus USB.");
+        }
+        std::printf("Entrada de audio HD60 S: %ls (IKsPropertySet soportado=%d, verificado=%d).\n",
+                    HD60SAudioInputLabel(usbDiagnostics.activeAudioInput),
+                    usbDiagnostics.analogAudioSupported ? 1 : 0,
+                    usbDiagnostics.analogAudioVerified ? 1 : 0);
+        std::printf("Estado del enlace HD60 S: %ls.\n", linkStateLabel ? linkStateLabel : L"Desconocido");
         return drawn > 0;
     }
 };
@@ -524,7 +602,8 @@ struct Probe {
               WasapiAudioEngine& audioController,
               const LatestFrameMailbox& mailbox,
               const D3D11Renderer& renderer,
-              const PowerStateController& power) {
+              const PowerStateController& power,
+              const wchar_t* linkStateLabel) {
         const auto now = GetTickCount64();
         const uint64_t drawn = renderer.PresentedFrames();
         if (hasPreviousDrawn && drawn >= previousDrawn && now > previousTick) {
@@ -544,7 +623,7 @@ struct Probe {
         if (hasRate) {
             std::printf("Peor intervalo de aproximadamente 1 s: %.1f fps.\n", worstRate);
         }
-        const bool rendered = capture.ReportProbe(mailbox, renderer, audioController, power, drawn);
+        const bool rendered = capture.ReportProbe(mailbox, renderer, audioController, power, linkStateLabel, drawn);
         std::fflush(stdout);
         KillTimer(window, probeTimer);
         durationMs = 0;
@@ -609,9 +688,52 @@ struct App {
         return ResolveAspectRatio(prefs.aspectRatioMode, fmt.aspectNum, fmt.aspectDen, fmt.width, fmt.height);
     }
 
+    std::wstring BuildStatusMessage(ViewerState s) const {
+        if (s == ViewerState::Playing) {
+            return {};
+        }
+        std::wstring text = StatusText(s);
+        if (capture.usbDiagnostics.IsSpeedBelowSuperSpeed()) {
+            text += L"\n⚠ Enlace USB 2.0 detectado — conecta la HD60 S a un puerto/cable USB 3.0 SuperSpeed";
+        }
+        return text;
+    }
+
+    const wchar_t* LinkStateLabel() const {
+        switch (state) {
+        case ViewerState::Playing: return L"Señal activa";
+        case ViewerState::NoSignal: return L"Sin señal HDMI";
+        case ViewerState::Connecting: return L"Conectando";
+        case ViewerState::Missing: return L"Capturadora no encontrada";
+        case ViewerState::Busy: return L"Capturadora ocupada";
+        case ViewerState::Failed: return L"Error de captura";
+        }
+        return L"Desconocido";
+    }
+
+    void RefreshUsbDiagnostics(HWND window, const std::wstring& devicePath = L"") {
+        const bool keepSupported = capture.audioInputController.IsSupported();
+        const bool keepVerified = capture.audioInputController.IsVerified();
+        const HD60SAudioInput keepInput = capture.audioInputController.CurrentInput();
+        capture.usbDiagnostics = QueryHD60SUsbDiagnostics(devicePath);
+        if (capture.usbDiagnostics.connected && keepSupported) {
+            capture.usbDiagnostics.analogAudioSupported = true;
+            capture.usbDiagnostics.analogAudioVerified = keepVerified;
+            capture.usbDiagnostics.activeAudioInput = keepInput;
+        }
+        if (window && IsWindow(window)) {
+            renderer.SetStatusText(BuildStatusMessage(state).c_str());
+            PushOverlaySnapshot(window);
+        }
+    }
+
     std::wstring BuildHudText() const {
         if (state != ViewerState::Playing) {
-            return StatusText(state);
+            std::wstring text = StatusText(state);
+            if (capture.usbDiagnostics.IsSpeedBelowSuperSpeed()) {
+                text += L" · ⚠ USB 2.0 (requiere USB 3.0)";
+            }
+            return text;
         }
         const auto stats = renderer.GetStats();
         const auto fmt = mailbox.CurrentFormat();
@@ -621,18 +743,19 @@ struct App {
         if (fps <= 0.1 && fmt.frameTime > 0) {
             fps = 10000000.0 / static_cast<double>(fmt.frameTime);
         }
-        wchar_t buf[256]{};
+        wchar_t buf[320]{};
         const wchar_t* modeTag = stats.tearingActive ? L"VRR" : (stats.usingCompositionSwapChain ? L"Flip·DComp" : L"Flip");
+        const wchar_t* speedWarn = capture.usbDiagnostics.IsSpeedBelowSuperSpeed() ? L" · ⚠ USB 2.0" : L"";
         if (stats.avgLatencyMs > 0.0) {
-            std::swprintf(buf, 256, L"%dx%d · %.1f fps · %.1f ms (máx %.1f) · desc %llu · %ls",
+            std::swprintf(buf, 320, L"%dx%d · %.1f fps · %.1f ms (máx %.1f) · desc %llu · %ls%ls",
                           w, h, fps, stats.avgLatencyMs, stats.maxLatencyMs,
                           static_cast<unsigned long long>(mailbox.DroppedFrames()),
-                          modeTag);
+                          modeTag, speedWarn);
         } else {
-            std::swprintf(buf, 256, L"%dx%d · %.1f fps · desc %llu · %ls",
+            std::swprintf(buf, 320, L"%dx%d · %.1f fps · desc %llu · %ls%ls",
                           w, h, fps,
                           static_cast<unsigned long long>(mailbox.DroppedFrames()),
-                          modeTag);
+                          modeTag, speedWarn);
         }
         return buf;
     }
@@ -646,6 +769,12 @@ struct App {
         snap.muted = prefs.muted;
         snap.audioAvailable = true;
         snap.audioDeviceLabel = audioController.ActiveDeviceName();
+        snap.hd60sAudioInputAvailable = capture.usbDiagnostics.analogAudioSupported;
+        snap.hd60sAnalogAudioActive = (capture.usbDiagnostics.activeAudioInput == HD60SAudioInput::Analog35mm);
+        snap.usbSpeedWarning = !clickThroughActive && capture.usbDiagnostics.IsSpeedBelowSuperSpeed();
+        if (snap.usbSpeedWarning) {
+            snap.usbWarningText = L"⚠ Enlace USB 2.0 detectado — conecta la HD60 S a un puerto/cable USB 3.0 SuperSpeed";
+        }
         snap.miniMonitorActive = miniMonitorActive;
         snap.fullscreenActive = isFullscreen;
         snap.hoveredControl = hoveredControl;
@@ -781,12 +910,12 @@ struct App {
             return;
         }
         state = next;
-        renderer.SetStatusText(StatusText(next));
+        renderer.SetStatusText(BuildStatusMessage(next).c_str());
         renderer.SetActive(next == ViewerState::Playing);
         audioController.SetPlaybackActive(next == ViewerState::Playing);
         std::fwprintf(stderr, L"%ls\n", next == ViewerState::Playing ? L"Señal activa" : StatusText(next));
         EvaluatePowerState(window, next == ViewerState::Playing ? L"señal activa" : StatusText(next));
-        if (prefs.hudVisible) {
+        if (prefs.hudVisible || capture.usbDiagnostics.IsSpeedBelowSuperSpeed()) {
             PushOverlaySnapshot(window);
         }
     }
@@ -794,8 +923,10 @@ struct App {
     void Disconnect(HWND window, ViewerState reason) {
         KillTimer(window, captureTimer);
         KillTimer(window, hotplugReconnectTimer);
-        SetState(window, reason);
         capture.Stop(audioController);
+        RefreshUsbDiagnostics(nullptr);
+        SetState(window, reason);
+        PushOverlaySnapshot(window);
         if (probe.durationMs == 0 || probe.keepWindow) {
             SetTimer(window, captureTimer, retryMs, nullptr);
         }
@@ -841,10 +972,15 @@ struct App {
         KillTimer(window, hotplugReconnectTimer);
         connecting = true;
         try {
-            capture.Start(window, mailbox, renderer, audioController, previewVideo);
+            const HD60SAudioInput desiredInput = (prefs.hd60sAudioInput == 1u)
+                ? HD60SAudioInput::Analog35mm
+                : HD60SAudioInput::Hdmi;
+            capture.Start(window, mailbox, renderer, audioController, previewVideo,
+                          persistPreferences, desiredInput);
             lastObservedReceivedFrames = mailbox.ReceivedFrames();
             lastFrameActivityTick = GetTickCount64();
             ReadSignal(window);
+            PushOverlaySnapshot(window);
         } catch (const CaptureError& error) {
             const auto reason = ErrorState(error.code);
             if (state != reason) {
@@ -1112,6 +1248,65 @@ struct App {
         PushOverlaySnapshot(window);
     }
 
+    void SetHD60SAudioInput(HWND window, HD60SAudioInput mode) {
+        if (!capture.usbDiagnostics.analogAudioSupported) {
+            return;
+        }
+        if (capture.SetAudioInput(mode)) {
+            prefs.hd60sAudioInput = (mode == HD60SAudioInput::Analog35mm) ? 1u : 0u;
+            PersistPreferencesNow(window);
+            std::fwprintf(stderr, L"Entrada de audio HD60 S: %ls\n", HD60SAudioInputLabel(mode));
+            ShowBarAndCursor(window);
+            PushOverlaySnapshot(window);
+        } else {
+            std::fwprintf(stderr, L"No se pudo cambiar la entrada de audio HD60 S a %ls.\n",
+                          HD60SAudioInputLabel(mode));
+        }
+    }
+
+    void ToggleHD60SAudioInput(HWND window) {
+        if (!capture.usbDiagnostics.analogAudioSupported) {
+            return;
+        }
+        const HD60SAudioInput next = (capture.usbDiagnostics.activeAudioInput == HD60SAudioInput::Analog35mm)
+            ? HD60SAudioInput::Hdmi
+            : HD60SAudioInput::Analog35mm;
+        SetHD60SAudioInput(window, next);
+    }
+
+    std::wstring BuildUsbDiagnosticsBlock() const {
+        const auto& diag = capture.usbDiagnostics;
+        if (!diag.connected || diag.productId == 0) {
+            return L"Diagnóstico USB (HD60 S):\n  • Estado: no detectada en el bus USB";
+        }
+        wchar_t usbBuf[768]{};
+        const wchar_t* speedAlert = diag.IsSpeedBelowSuperSpeed()
+            ? L" ⚠️ ALERTA: enlace USB 2.0 (requiere USB 3.0 SuperSpeed)"
+            : L"";
+        const wchar_t* drvText = diag.driverVersion.empty() ? L"CY3014.X64" : diag.driverVersion.c_str();
+        const wchar_t* audioInText = diag.analogAudioSupported
+            ? HD60SAudioInputLabel(diag.activeAudioInput)
+            : L"Audio HDMI (conmutador 3,5 mm no disponible)";
+        std::swprintf(
+            usbBuf, 768,
+            L"Diagnóstico USB (HD60 S):\n"
+            L"  • Dispositivo: VID 0x%04X · PID 0x%04X (%ls)\n"
+            L"  • Velocidad USB: %ls%ls\n"
+            L"  • Controlador / Puerto: CY3014.X64 (%ls) · Puerto %u\n"
+            L"  • Entrada de audio: %ls\n"
+            L"  • Estado del enlace: %ls",
+            diag.vendorId,
+            diag.productId,
+            HD60SGenerationLabel(diag.generation),
+            HD60SUsbSpeedLabel(diag.usbSpeed),
+            speedAlert,
+            drvText,
+            diag.portNumber,
+            audioInText,
+            LinkStateLabel());
+        return usbBuf;
+    }
+
     void ShowInfoDialog(HWND window) {
         const auto stats = renderer.GetStats();
         const auto fmt = mailbox.CurrentFormat();
@@ -1128,11 +1323,13 @@ struct App {
         const wchar_t* audioQueueLabel = audioStatus.usingRtwq
             ? L"Real-Time Work Queue"
             : L"MMCSS Pro Audio";
+        const std::wstring usbBlock = BuildUsbDiagnosticsBlock();
 
-        wchar_t msg[1792]{};
+        wchar_t msg[2560]{};
         std::swprintf(
-            msg, 1792,
+            msg, 2560,
             L"ReCapture — Visor HDMI de baja latencia (Windows 11)\n\n"
+            L"%ls\n\n"
             L"Señal: %dx%d · %.2f fps\n"
             L"Presentación: DXGI FlipDiscard (%ls), Latencia=1, Búferes=%u%ls\n"
             L"Latencia media / máx: %.2f ms / %.2f ms (descartes: %llu)\n"
@@ -1147,7 +1344,8 @@ struct App {
             L"  • Ctrl+I: HUD técnico en vivo\n"
             L"  • Ctrl+B: Ocultar/mostrar barra flotante y cursor\n"
             L"  • Ctrl+Shift+V: Alternar ALLOW_TEARING (VRR fullscreen)\n"
-            L"  • Clic derecho: Salida de audio, aspecto, opacidad y opciones",
+            L"  • Clic derecho: Entrada HDMI/3,5 mm, salida de audio, aspecto y opciones",
+            usbBlock.c_str(),
             stats.currentWidth > 0 ? stats.currentWidth : fmt.width,
             stats.currentHeight > 0 ? stats.currentHeight : fmt.height,
             fps,
@@ -1168,9 +1366,12 @@ struct App {
             AspectRatioModeLabel(prefs.aspectRatioMode),
             prefs.clickThroughOpacityPercent);
 
+        const UINT iconFlag = capture.usbDiagnostics.IsSpeedBelowSuperSpeed()
+            ? MB_ICONWARNING
+            : MB_ICONINFORMATION;
         menuTracking = true;
         KillTimer(window, uiHideTimer);
-        MessageBoxW(window, msg, L"ReCapture — Información y atajos", MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(window, msg, L"ReCapture — Información y atajos", MB_OK | iconFlag);
         menuTracking = false;
         ArmUiHideTimer(window);
     }
@@ -1247,11 +1448,13 @@ struct App {
         HMENU aspectMenu = CreatePopupMenu();
         HMENU opacityMenu = CreatePopupMenu();
         HMENU audioMenu = CreatePopupMenu();
-        if (!menu || !aspectMenu || !opacityMenu || !audioMenu) {
+        HMENU audioInputMenu = CreatePopupMenu();
+        if (!menu || !aspectMenu || !opacityMenu || !audioMenu || !audioInputMenu) {
             if (menu) DestroyMenu(menu);
             if (aspectMenu) DestroyMenu(aspectMenu);
             if (opacityMenu) DestroyMenu(opacityMenu);
             if (audioMenu) DestroyMenu(audioMenu);
+            if (audioInputMenu) DestroyMenu(audioInputMenu);
             return;
         }
 
@@ -1278,6 +1481,22 @@ struct App {
         const auto audioDevices = audioController.ListOutputDevices();
         AppendAudioMenuItems(audioMenu, audioDevices);
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(audioMenu), L"Salida de audio");
+
+        const bool inputSupported = capture.usbDiagnostics.analogAudioSupported;
+        const bool analogActive = inputSupported
+            && (capture.usbDiagnostics.activeAudioInput == HD60SAudioInput::Analog35mm);
+        AppendMenuW(audioInputMenu,
+                    MF_STRING | (!analogActive ? MF_CHECKED : 0) | (inputSupported ? 0 : MF_GRAYED),
+                    kMenuAudioInputHdmi, L"Audio HDMI");
+        AppendMenuW(audioInputMenu,
+                    MF_STRING | (analogActive ? MF_CHECKED : 0) | (inputSupported ? 0 : MF_GRAYED),
+                    kMenuAudioInputAnalog, L"Entrada analógica 3,5 mm (Chat Link)");
+        if (!inputSupported) {
+            AppendMenuW(audioInputMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(audioInputMenu, MF_STRING | MF_GRAYED, 0,
+                        L"Conmutación no confirmada por el controlador actual");
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(audioInputMenu), L"Entrada de audio (HD60 S)");
 
         AppendMenuW(menu, MF_STRING | (prefs.muted ? MF_CHECKED : 0), kMenuMute, L"Silenciar audio\tM");
         AppendMenuW(menu, MF_STRING | (prefs.hudVisible ? MF_CHECKED : 0), kMenuHud, L"HUD técnico\tCtrl+I");
@@ -1328,6 +1547,10 @@ struct App {
             PushOverlaySnapshot(window);
         } else if (cmd == kMenuInfo) {
             ShowInfoDialog(window);
+        } else if (cmd == kMenuAudioInputHdmi) {
+            SetHD60SAudioInput(window, HD60SAudioInput::Hdmi);
+        } else if (cmd == kMenuAudioInputAnalog) {
+            SetHD60SAudioInput(window, HD60SAudioInput::Analog35mm);
         } else if (HandleAudioMenuCommand(window, cmd, audioDevices)) {
             PushOverlaySnapshot(window);
         } else if (cmd >= kMenuAspectBase && cmd <= kMenuAspectBase + static_cast<UINT>(AspectRatioMode::Free)) {
@@ -1352,6 +1575,9 @@ struct App {
             break;
         case OverlayControlId::AudioOutput:
             ShowAudioOutputPopup(window, layout);
+            break;
+        case OverlayControlId::AudioInput:
+            ToggleHD60SAudioInput(window);
             break;
         case OverlayControlId::PinMiniMonitor:
             ToggleMiniMonitor(window);
@@ -1523,8 +1749,10 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             app->mouseTracking = true;
         }
 
-        const OverlayLayout layout = ComputeOverlayLayout(app->clientWidth, app->clientHeight,
-                                                          app->currentDpi, app->prefs.hudVisible);
+        const OverlayLayout layout = ComputeOverlayLayout(
+            app->clientWidth, app->clientHeight, app->currentDpi, app->prefs.hudVisible,
+            app->capture.usbDiagnostics.analogAudioSupported,
+            app->capture.usbDiagnostics.IsSpeedBelowSuperSpeed());
         if (app->draggingSlider) {
             app->prefs.volume = SliderValueFromClientX(layout, x);
             if (app->prefs.volume > 0.001f && app->prefs.muted) {
@@ -1564,8 +1792,10 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
         const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
         app->ShowBarAndCursor(window);
-        const OverlayLayout layout = ComputeOverlayLayout(app->clientWidth, app->clientHeight,
-                                                          app->currentDpi, app->prefs.hudVisible);
+        const OverlayLayout layout = ComputeOverlayLayout(
+            app->clientWidth, app->clientHeight, app->currentDpi, app->prefs.hudVisible,
+            app->capture.usbDiagnostics.analogAudioSupported,
+            app->capture.usbDiagnostics.IsSpeedBelowSuperSpeed());
         const OverlayControlId hit = HitTestFloatingBar(layout, x, y);
         if (hit == OverlayControlId::VolumeSlider) {
             app->draggingSlider = true;
@@ -1621,8 +1851,10 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             if (GetCapture() == window) {
                 ReleaseCapture();
             }
-            const OverlayLayout layout = ComputeOverlayLayout(app->clientWidth, app->clientHeight,
-                                                              app->currentDpi, app->prefs.hudVisible);
+            const OverlayLayout layout = ComputeOverlayLayout(
+                app->clientWidth, app->clientHeight, app->currentDpi, app->prefs.hudVisible,
+                app->capture.usbDiagnostics.analogAudioSupported,
+                app->capture.usbDiagnostics.IsSpeedBelowSuperSpeed());
             const OverlayControlId hit = HitTestFloatingBar(layout, x, y);
             app->PushOverlaySnapshot(window);
             if (hit == pressed) {
@@ -1641,8 +1873,10 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
         const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
         if (app->barVisible) {
-            const OverlayLayout layout = ComputeOverlayLayout(app->clientWidth, app->clientHeight,
-                                                              app->currentDpi, app->prefs.hudVisible);
+            const OverlayLayout layout = ComputeOverlayLayout(
+                app->clientWidth, app->clientHeight, app->currentDpi, app->prefs.hudVisible,
+                app->capture.usbDiagnostics.analogAudioSupported,
+                app->capture.usbDiagnostics.IsSpeedBelowSuperSpeed());
             if (layout.barFits && x >= layout.barWindowRect.left && x < layout.barWindowRect.right
                 && y >= layout.barWindowRect.top && y < layout.barWindowRect.bottom) {
                 return 0;
@@ -1825,8 +2059,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         if (wParam == DBT_DEVICEREMOVECOMPLETE) {
             if (app->capture.control && !IsSourcePresent(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S")) {
                 app->Disconnect(window, ViewerState::Missing);
+            } else {
+                app->RefreshUsbDiagnostics(window);
             }
         } else if (wParam == DBT_DEVICEARRIVAL) {
+            app->RefreshUsbDiagnostics(window);
             if (!app->capture.control && (app->probe.durationMs == 0 || app->probe.keepWindow)) {
                 SetTimer(window, hotplugReconnectTimer, hotplugDebounceMs, nullptr);
             }
@@ -1834,15 +2071,21 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             if (app->capture.control) {
                 if (!IsSourcePresent(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S")) {
                     app->Disconnect(window, ViewerState::Missing);
+                } else {
+                    app->RefreshUsbDiagnostics(window);
                 }
-            } else if (app->probe.durationMs == 0 || app->probe.keepWindow) {
-                SetTimer(window, hotplugReconnectTimer, hotplugDebounceMs, nullptr);
+            } else {
+                app->RefreshUsbDiagnostics(window);
+                if (app->probe.durationMs == 0 || app->probe.keepWindow) {
+                    SetTimer(window, hotplugReconnectTimer, hotplugDebounceMs, nullptr);
+                }
             }
         }
         break;
     case WM_TIMER:
         if (wParam == probeTimer) {
-            app->probe.Tick(window, app->capture, app->audioController, app->mailbox, app->renderer, app->power);
+            app->probe.Tick(window, app->capture, app->audioController, app->mailbox, app->renderer, app->power,
+                            app->LinkStateLabel());
             return 0;
         }
         if (wParam == hotplugReconnectTimer) {
@@ -2019,7 +2262,8 @@ int Run(UINT probeDuration, bool previewVideo, bool keepWindow, bool allowTearin
 
     app->mailbox.SetFormatNotification(window, formatChangedMessage);
     app->renderer.SetFrameActivityNotification(frameActivityMessage);
-    app->renderer.SetStatusText(StatusText(app->state));
+    app->RefreshUsbDiagnostics(nullptr);
+    app->renderer.SetStatusText(app->BuildStatusMessage(app->state).c_str());
     if (!app->renderer.Start(window, &app->mailbox, allowTearing)) {
         DestroyWindow(window);
         return 1;

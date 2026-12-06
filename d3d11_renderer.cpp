@@ -178,6 +178,68 @@ void DrawPinIcon(ID2D1DeviceContext* ctx,
                  ID2D1SolidColorBrush* brush,
                  const OverlayRectF& box,
                  float scale,
+                 bool active);
+
+void DrawAudioInputIcon(ID2D1DeviceContext* ctx,
+                        ID2D1SolidColorBrush* brush,
+                        const OverlayRectF& box,
+                        float scale,
+                        bool analogActive) {
+    const float cx = (box.left + box.right) * 0.5f;
+    const float cy = (box.top + box.bottom) * 0.5f;
+    const float stroke = 1.6f * scale;
+
+    if (analogActive) {
+        // 3.5 mm Chat Link headset / analog line-in glyph in accent cyan
+        brush->SetColor(D2D1::ColorF(0.30f, 0.76f, 1.0f, 1.0f));
+        const float arcW = 5.6f * scale;
+        const float topY = cy - 5.2f * scale;
+        const float midY = cy - 0.5f * scale;
+        const float botY = cy + 4.8f * scale;
+        // Headband top & sides
+        ctx->DrawLine(D2D1::Point2F(cx - arcW * 0.65f, topY),
+                      D2D1::Point2F(cx + arcW * 0.65f, topY), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx - arcW, midY),
+                      D2D1::Point2F(cx - arcW * 0.65f, topY), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx + arcW, midY),
+                      D2D1::Point2F(cx + arcW * 0.65f, topY), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx - arcW, midY),
+                      D2D1::Point2F(cx - arcW, botY), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx + arcW, midY),
+                      D2D1::Point2F(cx + arcW, botY), brush, stroke);
+        // Earcups
+        ctx->FillRoundedRectangle(
+            D2D1::RoundedRect(
+                D2D1::RectF(cx - arcW - 1.2f * scale, cy + 0.5f * scale, cx - arcW + 2.4f * scale, botY + 1.0f * scale),
+                1.0f * scale, 1.0f * scale),
+            brush);
+        ctx->FillRoundedRectangle(
+            D2D1::RoundedRect(
+                D2D1::RectF(cx + arcW - 2.4f * scale, cy + 0.5f * scale, cx + arcW + 1.2f * scale, botY + 1.0f * scale),
+                1.0f * scale, 1.0f * scale),
+            brush);
+    } else {
+        // HDMI connector glyph in neutral white
+        brush->SetColor(D2D1::ColorF(0.95f, 0.96f, 0.98f, 1.0f));
+        const float topW = 6.5f * scale;
+        const float botW = 4.6f * scale;
+        const float topY = cy - 3.6f * scale;
+        const float midY = cy + 0.8f * scale;
+        const float botY = cy + 3.6f * scale;
+        ctx->DrawLine(D2D1::Point2F(cx - topW, topY), D2D1::Point2F(cx + topW, topY), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx - topW, topY), D2D1::Point2F(cx - topW, midY), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx + topW, topY), D2D1::Point2F(cx + topW, midY), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx - topW, midY), D2D1::Point2F(cx - botW, botY), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx + topW, midY), D2D1::Point2F(cx + botW, botY), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx - botW, botY), D2D1::Point2F(cx + botW, botY), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx - 3.2f * scale, cy), D2D1::Point2F(cx + 3.2f * scale, cy), brush, stroke * 0.9f);
+    }
+}
+
+void DrawPinIcon(ID2D1DeviceContext* ctx,
+                 ID2D1SolidColorBrush* brush,
+                 const OverlayRectF& box,
+                 float scale,
                  bool active) {
     const float cx = (box.left + box.right) * 0.5f;
     const float cy = (box.top + box.bottom) * 0.5f;
@@ -1065,6 +1127,13 @@ bool D3D11Renderer::DrawFloatingBarSurface(const OverlaySnapshot& snap, const Ov
                                   brush.Get(), 1.4f * scale);
         }
 
+        // HD60 S Audio input selector (HDMI vs 3.5 mm Chat Link)
+        if (layout.showAudioInput) {
+            DrawButtonBackdrop(d2dContext_.Get(), brush.Get(), layout.audioInputBtn, btnRadius,
+                               OverlayControlId::AudioInput, snap.hoveredControl, snap.pressedControl);
+            DrawAudioInputIcon(d2dContext_.Get(), brush.Get(), layout.audioInputBtn, scale, snap.hd60sAnalogAudioActive);
+        }
+
         // Pin (Always-on-Top mini-monitor), HUD, Info, Fullscreen
         DrawButtonBackdrop(d2dContext_.Get(), brush.Get(), layout.pinBtn, btnRadius,
                            OverlayControlId::PinMiniMonitor, snap.hoveredControl, snap.pressedControl);
@@ -1154,14 +1223,23 @@ bool D3D11Renderer::DrawHudSurface(const OverlaySnapshot& snap, const OverlayLay
     d2dContext_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
     d2dContext_->SetTransform(D2D1::Matrix3x2F::Translation(ox, oy));
 
+    const std::wstring& displayText = snap.hudVisible ? snap.hudText : snap.usbWarningText;
     ComPtr<ID2D1SolidColorBrush> brush;
     if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &brush))) {
         const float scale = layout.dpiScale;
-        brush->SetColor(D2D1::ColorF(0.09f, 0.09f, 0.10f, 0.85f));
+        if (snap.usbSpeedWarning) {
+            brush->SetColor(D2D1::ColorF(0.22f, 0.13f, 0.03f, 0.92f));
+        } else {
+            brush->SetColor(D2D1::ColorF(0.09f, 0.09f, 0.10f, 0.85f));
+        }
         const D2D1_ROUNDED_RECT bg = D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, fw - 0.5f, fh - 0.5f),
                                                        layout.hudCornerRadius, layout.hudCornerRadius);
         d2dContext_->FillRoundedRectangle(bg, brush.Get());
-        brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f));
+        if (snap.usbSpeedWarning) {
+            brush->SetColor(D2D1::ColorF(0.98f, 0.65f, 0.08f, 0.88f));
+        } else {
+            brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f));
+        }
         d2dContext_->DrawRoundedRectangle(bg, brush.Get(), 1.0f * scale);
 
         ComPtr<IDWriteTextFormat> textFormat;
@@ -1176,9 +1254,10 @@ bool D3D11Renderer::DrawHudSurface(const OverlaySnapshot& snap, const OverlayLay
             if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(textFormat.Get(), &ellipsis))) {
                 textFormat->SetTrimming(&trimming, ellipsis.Get());
             }
-            brush->SetColor(D2D1::ColorF(0.96f, 0.97f, 0.99f, 0.96f));
+            brush->SetColor(snap.usbSpeedWarning ? D2D1::ColorF(1.0f, 0.94f, 0.80f, 0.98f)
+                                                 : D2D1::ColorF(0.96f, 0.97f, 0.99f, 0.96f));
             const D2D1_RECT_F textRect = D2D1::RectF(10.0f * scale, 0.0f, fw - 10.0f * scale, fh);
-            d2dContext_->DrawTextW(snap.hudText.c_str(), static_cast<UINT32>(snap.hudText.size()),
+            d2dContext_->DrawTextW(displayText.c_str(), static_cast<UINT32>(displayText.size()),
                                    textFormat.Get(), textRect, brush.Get());
         }
     }
@@ -1208,9 +1287,12 @@ void D3D11Renderer::UpdateOverlayVisuals() {
     ReleaseSRWLockShared(&overlayLock_);
 
     const UINT dpi = currentDpi_.load(std::memory_order_acquire);
-    const OverlayLayout layout = ComputeOverlayLayout(swapChainWidth_, swapChainHeight_, dpi, snap.hudVisible);
+    const OverlayLayout layout = ComputeOverlayLayout(
+        swapChainWidth_, swapChainHeight_, dpi, snap.hudVisible,
+        snap.hd60sAudioInputAvailable, snap.usbSpeedWarning);
     const bool wantBar = snap.barVisible && layout.barFits;
-    const bool wantHud = snap.hudVisible && layout.hudFits && !snap.hudText.empty();
+    const bool wantAlertOnly = !snap.hudVisible && snap.usbSpeedWarning && !snap.usbWarningText.empty() && layout.hudFits;
+    const bool wantHud = (snap.hudVisible && layout.hudFits && !snap.hudText.empty()) || wantAlertOnly;
 
     bool needCommit = false;
 

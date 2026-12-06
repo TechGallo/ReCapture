@@ -316,6 +316,9 @@ ViewerPreferences LoadViewerPreferences(const wchar_t* regSubKey) {
     if (ReadRegDword(key, L"AudioExclusiveMode", dw)) {
         prefs.audioExclusiveMode = (dw != 0);
     }
+    if (ReadRegDword(key, L"HD60SAudioInput", dw)) {
+        prefs.hd60sAudioInput = (dw == 1u) ? 1u : 0u;
+    }
     if (ReadRegRect(key, L"StandardWindowRect", prefs.standardWindowRect)) {
         prefs.hasStandardWindowRect = true;
     }
@@ -346,6 +349,7 @@ bool SaveViewerPreferences(const ViewerPreferences& prefs, const wchar_t* regSub
     WriteRegDword(key, L"ClickThroughOpacityPercent", ClampOpacity(prefs.clickThroughOpacityPercent));
     WriteRegString(key, L"AudioOutputDeviceId", prefs.audioOutputDeviceId);
     WriteRegDword(key, L"AudioExclusiveMode", prefs.audioExclusiveMode ? 1u : 0u);
+    WriteRegDword(key, L"HD60SAudioInput", prefs.hd60sAudioInput == 1u ? 1u : 0u);
     if (prefs.hasStandardWindowRect) {
         WriteRegRect(key, L"StandardWindowRect", prefs.standardWindowRect);
     }

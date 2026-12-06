@@ -33,6 +33,7 @@ struct ViewerPreferences {
     bool muted = false;
     std::wstring audioOutputDeviceId;
     bool audioExclusiveMode = false;
+    uint32_t hd60sAudioInput = 0;  // 0 = Audio HDMI, 1 = Entrada analógica 3,5 mm (Chat Link)
     uint32_t clickThroughOpacityPercent = kDefaultClickThroughOpacityPercent;
     bool hasStandardWindowRect = false;
     RECT standardWindowRect{};

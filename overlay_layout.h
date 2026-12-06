@@ -10,6 +10,7 @@ enum class OverlayControlId {
     Mute,
     VolumeSlider,
     AudioOutput,
+    AudioInput,
     PinMiniMonitor,
     ToggleHud,
     Info,
@@ -37,6 +38,10 @@ struct OverlaySnapshot {
     bool muted = false;
     bool audioAvailable = true;
     std::wstring audioDeviceLabel = L"Sistema";
+    bool hd60sAudioInputAvailable = false;
+    bool hd60sAnalogAudioActive = false;
+    bool usbSpeedWarning = false;
+    std::wstring usbWarningText;
     bool miniMonitorActive = false;
     bool fullscreenActive = false;
     OverlayControlId hoveredControl = OverlayControlId::None;
@@ -47,11 +52,13 @@ struct OverlaySnapshot {
 struct OverlayLayout {
     bool barFits = false;
     bool showAudioOutput = false;
+    bool showAudioInput = false;
     RECT barWindowRect{};
     OverlayRectF muteBtn{};
     OverlayRectF sliderHitRect{};
     OverlayRectF sliderTrackRect{};
     OverlayRectF audioOutputBtn{};
+    OverlayRectF audioInputBtn{};
     OverlayRectF pinBtn{};
     OverlayRectF hudBtn{};
     OverlayRectF infoBtn{};
@@ -64,6 +71,11 @@ struct OverlayLayout {
     float hudCornerRadius = 7.0f;
 };
 
-OverlayLayout ComputeOverlayLayout(uint32_t clientW, uint32_t clientH, UINT dpi, bool hudVisible);
+OverlayLayout ComputeOverlayLayout(uint32_t clientW,
+                                   uint32_t clientH,
+                                   UINT dpi,
+                                   bool hudVisible,
+                                   bool audioInputAvailable = false,
+                                   bool usbSpeedWarning = false);
 OverlayControlId HitTestFloatingBar(const OverlayLayout& layout, int clientX, int clientY);
 float SliderValueFromClientX(const OverlayLayout& layout, int clientX);
