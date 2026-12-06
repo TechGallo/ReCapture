@@ -1,3 +1,4 @@
 #include "resource.h"
 
 IDI_RECAPTURE ICON "icons/ReCapture.ico"
+IDR_RECAPTURE_MANIFEST 24 "ReCapture.manifest"

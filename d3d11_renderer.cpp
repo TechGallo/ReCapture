@@ -3,6 +3,7 @@
 #include <d3dcompiler.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -89,6 +90,201 @@ bool IsDeviceLostError(HRESULT hr) {
     return hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET;
 }
 
+D2D1_RECT_F ToD2DRect(const OverlayRectF& r) {
+    return D2D1::RectF(r.left, r.top, r.right, r.bottom);
+}
+
+D2D1_ROUNDED_RECT ToRounded(const OverlayRectF& r, float radius) {
+    return D2D1::RoundedRect(ToD2DRect(r), radius, radius);
+}
+
+void DrawButtonBackdrop(ID2D1DeviceContext* ctx,
+                        ID2D1SolidColorBrush* brush,
+                        const OverlayRectF& rect,
+                        float radius,
+                        OverlayControlId id,
+                        OverlayControlId hovered,
+                        OverlayControlId pressed) {
+    if (pressed == id) {
+        brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f));
+        ctx->FillRoundedRectangle(ToRounded(rect, radius), brush);
+    } else if (hovered == id) {
+        brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.12f));
+        ctx->FillRoundedRectangle(ToRounded(rect, radius), brush);
+    }
+}
+
+void DrawSpeakerIcon(ID2D1DeviceContext* ctx,
+                     ID2D1SolidColorBrush* brush,
+                     const OverlayRectF& box,
+                     float scale,
+                     float volume,
+                     bool muted) {
+    const float cx = (box.left + box.right) * 0.5f;
+    const float cy = (box.top + box.bottom) * 0.5f;
+    const float stroke = 1.6f * scale;
+
+    if (muted) {
+        brush->SetColor(D2D1::ColorF(1.0f, 0.62f, 0.04f, 1.0f));
+    } else {
+        brush->SetColor(D2D1::ColorF(0.95f, 0.96f, 0.98f, 1.0f));
+    }
+
+    // Speaker body + horn
+    const float bodyW = 3.5f * scale;
+    const float bodyH = 5.0f * scale;
+    const float x0 = cx - 7.0f * scale;
+    ctx->FillRectangle(D2D1::RectF(x0, cy - bodyH * 0.5f, x0 + bodyW, cy + bodyH * 0.5f), brush);
+
+    ctx->DrawLine(D2D1::Point2F(x0 + bodyW, cy - bodyH * 0.5f),
+                  D2D1::Point2F(x0 + bodyW + 4.5f * scale, cy - 5.5f * scale),
+                  brush, stroke);
+    ctx->DrawLine(D2D1::Point2F(x0 + bodyW + 4.5f * scale, cy - 5.5f * scale),
+                  D2D1::Point2F(x0 + bodyW + 4.5f * scale, cy + 5.5f * scale),
+                  brush, stroke);
+    ctx->DrawLine(D2D1::Point2F(x0 + bodyW + 4.5f * scale, cy + 5.5f * scale),
+                  D2D1::Point2F(x0 + bodyW, cy + bodyH * 0.5f),
+                  brush, stroke);
+
+    if (muted || volume <= 0.001f) {
+        ctx->DrawLine(D2D1::Point2F(cx + 2.5f * scale, cy - 3.5f * scale),
+                      D2D1::Point2F(cx + 7.5f * scale, cy + 3.5f * scale),
+                      brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx + 7.5f * scale, cy - 3.5f * scale),
+                      D2D1::Point2F(cx + 2.5f * scale, cy + 3.5f * scale),
+                      brush, stroke);
+    } else {
+        // Sound waves
+        const float wx1 = cx + 3.2f * scale;
+        ctx->DrawLine(D2D1::Point2F(wx1, cy - 2.6f * scale),
+                      D2D1::Point2F(wx1 + 1.4f * scale, cy),
+                      brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(wx1 + 1.4f * scale, cy),
+                      D2D1::Point2F(wx1, cy + 2.6f * scale),
+                      brush, stroke);
+        if (volume >= 0.45f) {
+            const float wx2 = cx + 6.2f * scale;
+            ctx->DrawLine(D2D1::Point2F(wx2, cy - 4.6f * scale),
+                          D2D1::Point2F(wx2 + 1.8f * scale, cy),
+                          brush, stroke);
+            ctx->DrawLine(D2D1::Point2F(wx2 + 1.8f * scale, cy),
+                          D2D1::Point2F(wx2, cy + 4.6f * scale),
+                          brush, stroke);
+        }
+    }
+}
+
+void DrawPinIcon(ID2D1DeviceContext* ctx,
+                 ID2D1SolidColorBrush* brush,
+                 const OverlayRectF& box,
+                 float scale,
+                 bool active) {
+    const float cx = (box.left + box.right) * 0.5f;
+    const float cy = (box.top + box.bottom) * 0.5f;
+    const float stroke = 1.6f * scale;
+
+    if (active) {
+        brush->SetColor(D2D1::ColorF(0.30f, 0.76f, 1.0f, 1.0f));
+    } else {
+        brush->SetColor(D2D1::ColorF(0.95f, 0.96f, 0.98f, 1.0f));
+    }
+
+    const D2D1_RECT_F head = D2D1::RectF(cx - 4.0f * scale, cy - 6.0f * scale, cx + 4.0f * scale, cy - 3.5f * scale);
+    const D2D1_RECT_F neck = D2D1::RectF(cx - 2.5f * scale, cy - 3.5f * scale, cx + 2.5f * scale, cy + 0.5f * scale);
+    const D2D1_RECT_F base = D2D1::RectF(cx - 5.5f * scale, cy + 0.5f * scale, cx + 5.5f * scale, cy + 2.3f * scale);
+    if (active) {
+        ctx->FillRectangle(head, brush);
+        ctx->FillRectangle(neck, brush);
+        ctx->FillRectangle(base, brush);
+    } else {
+        ctx->DrawRectangle(head, brush, stroke * 0.85f);
+        ctx->DrawRectangle(neck, brush, stroke * 0.85f);
+        ctx->DrawLine(D2D1::Point2F(base.left, base.bottom), D2D1::Point2F(base.right, base.bottom), brush, stroke);
+    }
+    ctx->DrawLine(D2D1::Point2F(cx, cy + 2.3f * scale), D2D1::Point2F(cx, cy + 7.2f * scale), brush, stroke);
+}
+
+void DrawHudGaugeIcon(ID2D1DeviceContext* ctx,
+                      ID2D1SolidColorBrush* brush,
+                      const OverlayRectF& box,
+                      float scale,
+                      bool active) {
+    const float cx = (box.left + box.right) * 0.5f;
+    const float cy = (box.top + box.bottom) * 0.5f;
+    const float stroke = 1.6f * scale;
+
+    if (active) {
+        brush->SetColor(D2D1::ColorF(0.30f, 0.76f, 1.0f, 1.0f));
+    } else {
+        brush->SetColor(D2D1::ColorF(0.95f, 0.96f, 0.98f, 1.0f));
+    }
+
+    const D2D1_ELLIPSE ring = D2D1::Ellipse(D2D1::Point2F(cx, cy), 6.5f * scale, 6.5f * scale);
+    ctx->DrawEllipse(ring, brush, stroke);
+    ctx->DrawLine(D2D1::Point2F(cx, cy + 1.0f * scale),
+                  D2D1::Point2F(cx + 3.8f * scale, cy - 3.2f * scale),
+                  brush, stroke);
+    ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy + 1.0f * scale), 1.4f * scale, 1.4f * scale), brush);
+}
+
+void DrawInfoIcon(ID2D1DeviceContext* ctx,
+                  ID2D1SolidColorBrush* brush,
+                  const OverlayRectF& box,
+                  float scale) {
+    const float cx = (box.left + box.right) * 0.5f;
+    const float cy = (box.top + box.bottom) * 0.5f;
+    const float stroke = 1.6f * scale;
+
+    brush->SetColor(D2D1::ColorF(0.95f, 0.96f, 0.98f, 1.0f));
+    ctx->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 6.5f * scale, 6.5f * scale), brush, stroke);
+    ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy - 3.0f * scale), 1.05f * scale, 1.05f * scale), brush);
+    ctx->DrawLine(D2D1::Point2F(cx, cy - 0.5f * scale), D2D1::Point2F(cx, cy + 4.0f * scale), brush, stroke);
+}
+
+void DrawFullscreenIcon(ID2D1DeviceContext* ctx,
+                        ID2D1SolidColorBrush* brush,
+                        const OverlayRectF& box,
+                        float scale,
+                        bool fullscreen) {
+    const float cx = (box.left + box.right) * 0.5f;
+    const float cy = (box.top + box.bottom) * 0.5f;
+    const float stroke = 1.6f * scale;
+    const float d = 5.5f * scale;
+    const float arm = 3.2f * scale;
+
+    brush->SetColor(fullscreen ? D2D1::ColorF(0.30f, 0.76f, 1.0f, 1.0f)
+                               : D2D1::ColorF(0.95f, 0.96f, 0.98f, 1.0f));
+
+    if (!fullscreen) {
+        // Outward corner brackets
+        ctx->DrawLine(D2D1::Point2F(cx - d, cy - d), D2D1::Point2F(cx - d + arm, cy - d), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx - d, cy - d), D2D1::Point2F(cx - d, cy - d + arm), brush, stroke);
+
+        ctx->DrawLine(D2D1::Point2F(cx + d, cy - d), D2D1::Point2F(cx + d - arm, cy - d), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx + d, cy - d), D2D1::Point2F(cx + d, cy - d + arm), brush, stroke);
+
+        ctx->DrawLine(D2D1::Point2F(cx - d, cy + d), D2D1::Point2F(cx - d + arm, cy + d), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx - d, cy + d), D2D1::Point2F(cx - d, cy + d - arm), brush, stroke);
+
+        ctx->DrawLine(D2D1::Point2F(cx + d, cy + d), D2D1::Point2F(cx + d - arm, cy + d), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx + d, cy + d), D2D1::Point2F(cx + d, cy + d - arm), brush, stroke);
+    } else {
+        // Inward corner brackets
+        const float in = 2.0f * scale;
+        ctx->DrawLine(D2D1::Point2F(cx - in, cy - in), D2D1::Point2F(cx - in - arm, cy - in), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx - in, cy - in), D2D1::Point2F(cx - in, cy - in - arm), brush, stroke);
+
+        ctx->DrawLine(D2D1::Point2F(cx + in, cy - in), D2D1::Point2F(cx + in + arm, cy - in), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx + in, cy - in), D2D1::Point2F(cx + in, cy - in - arm), brush, stroke);
+
+        ctx->DrawLine(D2D1::Point2F(cx - in, cy + in), D2D1::Point2F(cx - in - arm, cy + in), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx - in, cy + in), D2D1::Point2F(cx - in, cy + in + arm), brush, stroke);
+
+        ctx->DrawLine(D2D1::Point2F(cx + in, cy + in), D2D1::Point2F(cx + in + arm, cy + in), brush, stroke);
+        ctx->DrawLine(D2D1::Point2F(cx + in, cy + in), D2D1::Point2F(cx + in, cy + in + arm), brush, stroke);
+    }
+}
+
 }  // namespace
 
 D3D11Renderer::~D3D11Renderer() {
@@ -107,6 +303,8 @@ bool D3D11Renderer::Start(HWND hwnd, LatestFrameMailbox* mailbox, bool initialAl
     active_.store(false, std::memory_order_release);
     tearingRequested_.store(initialAllowTearing, std::memory_order_release);
     swapChainCreations_.store(0, std::memory_order_relaxed);
+    overlayDirty_.store(true, std::memory_order_release);
+    opacityDirty_.store(false, std::memory_order_release);
     ResetMetrics();
 
     RECT rect{};
@@ -116,6 +314,9 @@ bool D3D11Renderer::Start(HWND hwnd, LatestFrameMailbox* mailbox, bool initialAl
     desiredWidth_.store(w, std::memory_order_release);
     desiredHeight_.store(h, std::memory_order_release);
     minimized_.store(IsIconic(hwnd_) != FALSE || w == 0 || h == 0, std::memory_order_release);
+
+    const UINT dpi = GetDpiForWindow(hwnd_);
+    currentDpi_.store(dpi > 0 ? dpi : 96u, std::memory_order_release);
 
     QueryPerformanceFrequency(&qpcFreq_);
 
@@ -189,6 +390,7 @@ void D3D11Renderer::SetWindowSize(uint32_t width, uint32_t height, bool minimize
     if (!isMin) {
         desiredWidth_.store(width, std::memory_order_release);
         desiredHeight_.store(height, std::memory_order_release);
+        overlayDirty_.store(true, std::memory_order_release);
     }
     if (wakeEvent_) {
         SetEvent(wakeEvent_);
@@ -197,6 +399,7 @@ void D3D11Renderer::SetWindowSize(uint32_t width, uint32_t height, bool minimize
 
 void D3D11Renderer::SetFullscreen(bool fullscreen) {
     fullscreen_.store(fullscreen, std::memory_order_release);
+    overlayDirty_.store(true, std::memory_order_release);
     if (wakeEvent_) {
         SetEvent(wakeEvent_);
     }
@@ -229,6 +432,36 @@ void D3D11Renderer::SetStatusText(const wchar_t* text) {
         if (wakeEvent_) {
             SetEvent(wakeEvent_);
         }
+    }
+}
+
+void D3D11Renderer::SetDpi(UINT dpi) {
+    const UINT safeDpi = dpi > 0 ? dpi : 96u;
+    if (currentDpi_.exchange(safeDpi, std::memory_order_acq_rel) != safeDpi) {
+        statusDirty_.store(true, std::memory_order_release);
+        overlayDirty_.store(true, std::memory_order_release);
+        if (wakeEvent_) {
+            SetEvent(wakeEvent_);
+        }
+    }
+}
+
+void D3D11Renderer::SetWindowOpacity(float opacity) {
+    const float clamped = std::clamp(opacity, 0.1f, 1.0f);
+    desiredOpacity_.store(clamped, std::memory_order_release);
+    opacityDirty_.store(true, std::memory_order_release);
+    if (wakeEvent_) {
+        SetEvent(wakeEvent_);
+    }
+}
+
+void D3D11Renderer::SetOverlaySnapshot(const OverlaySnapshot& snapshot) {
+    AcquireSRWLockExclusive(&overlayLock_);
+    overlaySnapshot_ = snapshot;
+    ReleaseSRWLockExclusive(&overlayLock_);
+    overlayDirty_.store(true, std::memory_order_release);
+    if (wakeEvent_) {
+        SetEvent(wakeEvent_);
     }
 }
 
@@ -275,6 +508,8 @@ D3D11Renderer::Stats D3D11Renderer::GetStats() const {
     stats.tearingSupported = tearingSupported_.load(std::memory_order_acquire);
     stats.tearingActive = statsTearingActive_.load(std::memory_order_relaxed);
     stats.tearingRequested = tearingRequested_.load(std::memory_order_acquire);
+    stats.usingCompositionSwapChain = statsCompositionActive_.load(std::memory_order_relaxed);
+    stats.windowOpacity = desiredOpacity_.load(std::memory_order_acquire);
     stats.currentWidth = statsSrcWidth_.load(std::memory_order_relaxed);
     stats.currentHeight = statsSrcHeight_.load(std::memory_order_relaxed);
     stats.textureReallocations = textureReallocations_.load(std::memory_order_relaxed);
@@ -310,6 +545,11 @@ bool D3D11Renderer::CreateDeviceResources() {
         &context_);
     if (FAILED(hr)) {
         return false;
+    }
+
+    ComPtr<ID3D10Multithread> multithread;
+    if (SUCCEEDED(device_.As(&multithread))) {
+        multithread->SetMultithreadProtected(TRUE);
     }
 
     ComPtr<IDXGIDevice> dxgiDevice;
@@ -400,11 +640,73 @@ bool D3D11Renderer::CreateDeviceResources() {
     queryDesc.Query = D3D11_QUERY_EVENT;
     device_->CreateQuery(&queryDesc, &gpuDrainQuery_);
 
+    // Direct2D + DirectWrite + DirectComposition initialization on renderThread_
+    if (SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(&d2dFactory_)))) {
+        if (SUCCEEDED(d2dFactory_->CreateDevice(dxgiDevice.Get(), &d2dDevice_))) {
+            d2dDevice_->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2dContext_);
+        }
+    }
+    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                        reinterpret_cast<IUnknown**>(dwriteFactory_.GetAddressOf()));
+
+    if (SUCCEEDED(DCompositionCreateDevice(dxgiDevice.Get(), IID_PPV_ARGS(&dcompDevice_)))) {
+        dcompDevice_->CreateVisual(&rootVisual_);
+        dcompDevice_->CreateVisual(&videoVisual_);
+        dcompDevice_->CreateVisual(&barVisual_);
+        dcompDevice_->CreateVisual(&hudVisual_);
+    }
+
+    overlayDirty_.store(true, std::memory_order_release);
+    opacityDirty_.store(true, std::memory_order_release);
     return true;
+}
+
+void D3D11Renderer::DetachCompositionTree() {
+    if (videoVisual_) {
+        videoVisual_->SetContent(nullptr);
+    }
+    if (barVisual_) {
+        barVisual_->SetContent(nullptr);
+    }
+    if (hudVisual_) {
+        hudVisual_->SetContent(nullptr);
+    }
+    if (rootVisual_) {
+        rootVisual_->RemoveAllVisuals();
+        rootVisual_->SetEffect(nullptr);
+    }
+    if (dcompTarget_) {
+        dcompTarget_->SetRoot(nullptr);
+    }
+    if (dcompDevice_) {
+        dcompDevice_->Commit();
+    }
+    dcompTarget_.Reset();
+    barSurface_.Reset();
+    hudSurface_.Reset();
+    opacityEffectGroup_.Reset();
+    videoAttached_ = false;
+    barAttached_ = false;
+    hudAttached_ = false;
+    barSurfW_ = 0;
+    barSurfH_ = 0;
+    hudSurfW_ = 0;
+    hudSurfH_ = 0;
+    appliedOpacity_ = 1.0f;
 }
 
 void D3D11Renderer::ReleaseDeviceResources() {
     DestroySwapChain(false);
+    hudVisual_.Reset();
+    barVisual_.Reset();
+    videoVisual_.Reset();
+    rootVisual_.Reset();
+    dcompTarget_.Reset();
+    dcompDevice_.Reset();
+    dwriteFactory_.Reset();
+    d2dContext_.Reset();
+    d2dDevice_.Reset();
+    d2dFactory_.Reset();
     gpuDrainQuery_.Reset();
     sourceSrv_.Reset();
     sourceTexture_.Reset();
@@ -462,6 +764,8 @@ void D3D11Renderer::DrainGpuCommands() {
 }
 
 void D3D11Renderer::DestroySwapChain(bool invalidateWindow) {
+    DetachCompositionTree();
+
     if (waitableObject_) {
         CloseHandle(waitableObject_);
         waitableObject_ = nullptr;
@@ -481,8 +785,10 @@ void D3D11Renderer::DestroySwapChain(bool invalidateWindow) {
     activeBufferCount_ = 0;
     activeSwapChainFlags_ = 0;
     swapChainUsingTearing_ = false;
+    swapChainIsComposition_ = false;
     statsBufferCount_.store(0, std::memory_order_relaxed);
     statsTearingActive_.store(false, std::memory_order_relaxed);
+    statsCompositionActive_.store(false, std::memory_order_relaxed);
     if (invalidateWindow && hwnd_ && IsWindow(hwnd_)) {
         InvalidateRect(hwnd_, nullptr, TRUE);
     }
@@ -494,6 +800,7 @@ bool D3D11Renderer::RecreateSwapChain(uint32_t width, uint32_t height, bool useT
     }
     DestroySwapChain(false);
 
+    const bool useComposition = !useTearing && dcompDevice_ && rootVisual_ && videoVisual_;
     const UINT bufferCount = useTearing ? 3u : 2u;
     const UINT flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
         | (useTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
@@ -511,12 +818,29 @@ bool D3D11Renderer::RecreateSwapChain(uint32_t width, uint32_t height, bool useT
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     desc.Flags = flags;
 
-    HRESULT hr = factory2_->CreateSwapChainForHwnd(device_.Get(), hwnd_, &desc, nullptr, nullptr, &swapChain1_);
-    if (FAILED(hr)) {
-        return false;
+    HRESULT hr = E_FAIL;
+    if (useComposition) {
+        hr = factory2_->CreateSwapChainForComposition(device_.Get(), &desc, nullptr, &swapChain1_);
+        if (FAILED(hr)) {
+            return false;
+        }
+        hr = dcompDevice_->CreateTargetForHwnd(hwnd_, TRUE, &dcompTarget_);
+        if (FAILED(hr)
+            || FAILED(videoVisual_->SetContent(swapChain1_.Get()))
+            || FAILED(rootVisual_->AddVisual(videoVisual_.Get(), FALSE, nullptr))
+            || FAILED(dcompTarget_->SetRoot(rootVisual_.Get()))
+            || FAILED(dcompDevice_->Commit())) {
+            DestroySwapChain(false);
+            return false;
+        }
+        videoAttached_ = true;
+    } else {
+        hr = factory2_->CreateSwapChainForHwnd(device_.Get(), hwnd_, &desc, nullptr, nullptr, &swapChain1_);
+        if (FAILED(hr)) {
+            return false;
+        }
+        factory2_->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
     }
-
-    factory2_->MakeWindowAssociation(hwnd_, DXGI_MWA_NO_ALT_ENTER);
 
     if (FAILED(swapChain1_.As(&swapChain2_))) {
         DestroySwapChain(false);
@@ -544,10 +868,14 @@ bool D3D11Renderer::RecreateSwapChain(uint32_t width, uint32_t height, bool useT
     activeBufferCount_ = bufferCount;
     activeSwapChainFlags_ = flags;
     swapChainUsingTearing_ = useTearing;
+    swapChainIsComposition_ = useComposition;
     repaintAfterResize_ = hasUploadedFrame_ || !active_.load(std::memory_order_acquire);
+    overlayDirty_.store(true, std::memory_order_release);
+    opacityDirty_.store(true, std::memory_order_release);
 
     statsBufferCount_.store(bufferCount, std::memory_order_relaxed);
     statsTearingActive_.store(useTearing, std::memory_order_relaxed);
+    statsCompositionActive_.store(useComposition, std::memory_order_relaxed);
     swapChainCreations_.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
@@ -586,7 +914,398 @@ bool D3D11Renderer::ResizeSwapChain(uint32_t width, uint32_t height) {
     swapChainWidth_ = width;
     swapChainHeight_ = height;
     repaintAfterResize_ = hasUploadedFrame_ || !active_.load(std::memory_order_acquire);
+    overlayDirty_.store(true, std::memory_order_release);
     return true;
+}
+
+bool D3D11Renderer::DrawFloatingBarSurface(const OverlaySnapshot& snap, const OverlayLayout& layout) {
+    if (!dcompDevice_ || !d2dContext_ || !dwriteFactory_ || !barVisual_) {
+        return false;
+    }
+    const uint32_t w = static_cast<uint32_t>(layout.barWindowRect.right - layout.barWindowRect.left);
+    const uint32_t h = static_cast<uint32_t>(layout.barWindowRect.bottom - layout.barWindowRect.top);
+    if (w == 0 || h == 0) {
+        return false;
+    }
+
+    if (!barSurface_ || barSurfW_ != w || barSurfH_ != h) {
+        barVisual_->SetContent(nullptr);
+        barSurface_.Reset();
+        if (FAILED(dcompDevice_->CreateSurface(w, h, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                               DXGI_ALPHA_MODE_PREMULTIPLIED, &barSurface_))) {
+            barSurfW_ = 0;
+            barSurfH_ = 0;
+            return false;
+        }
+        barSurfW_ = w;
+        barSurfH_ = h;
+        barVisual_->SetContent(barSurface_.Get());
+    }
+
+    ComPtr<IDXGISurface> dxgiSurface;
+    POINT offset{};
+    HRESULT hr = barSurface_->BeginDraw(nullptr, IID_PPV_ARGS(&dxgiSurface), &offset);
+    if (FAILED(hr) || !dxgiSurface) {
+        return false;
+    }
+
+    D2D1_BITMAP_PROPERTIES1 bp{};
+    bp.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    bp.dpiX = 96.0f;
+    bp.dpiY = 96.0f;
+    bp.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+
+    ComPtr<ID2D1Bitmap1> targetBitmap;
+    hr = d2dContext_->CreateBitmapFromDxgiSurface(dxgiSurface.Get(), &bp, &targetBitmap);
+    if (FAILED(hr) || !targetBitmap) {
+        barSurface_->EndDraw();
+        return false;
+    }
+
+    d2dContext_->SetTarget(targetBitmap.Get());
+    d2dContext_->SetDpi(96.0f, 96.0f);
+    d2dContext_->BeginDraw();
+
+    const float ox = static_cast<float>(offset.x);
+    const float oy = static_cast<float>(offset.y);
+    const float fw = static_cast<float>(w);
+    const float fh = static_cast<float>(h);
+    d2dContext_->PushAxisAlignedClip(D2D1::RectF(ox, oy, ox + fw, oy + fh), D2D1_ANTIALIAS_MODE_ALIASED);
+    d2dContext_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    d2dContext_->SetTransform(D2D1::Matrix3x2F::Translation(ox, oy));
+
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &brush))) {
+        const float scale = layout.dpiScale;
+
+        // Pill background & crisp border
+        brush->SetColor(D2D1::ColorF(0.11f, 0.11f, 0.13f, 0.88f));
+        const D2D1_ROUNDED_RECT bg = D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, fw - 0.5f, fh - 0.5f),
+                                                       layout.barCornerRadius, layout.barCornerRadius);
+        d2dContext_->FillRoundedRectangle(bg, brush.Get());
+        brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f));
+        d2dContext_->DrawRoundedRectangle(bg, brush.Get(), 1.0f * scale);
+
+        const float btnRadius = 6.0f * scale;
+        DrawButtonBackdrop(d2dContext_.Get(), brush.Get(), layout.muteBtn, btnRadius,
+                           OverlayControlId::Mute, snap.hoveredControl, snap.pressedControl);
+        DrawSpeakerIcon(d2dContext_.Get(), brush.Get(), layout.muteBtn, scale, snap.volume, snap.muted);
+
+        // Logarithmic volume slider track + active fill + thumb
+        const float trackRadius = layout.sliderTrackRect.Height() * 0.5f;
+        brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.22f));
+        d2dContext_->FillRoundedRectangle(ToRounded(layout.sliderTrackRect, trackRadius), brush.Get());
+
+        const float clampedVol = std::clamp(snap.volume, 0.0f, 1.0f);
+        const float fillWidth = layout.sliderTrackRect.Width() * clampedVol;
+        if (fillWidth > 0.5f) {
+            const OverlayRectF fillRect{
+                layout.sliderTrackRect.left,
+                layout.sliderTrackRect.top,
+                layout.sliderTrackRect.left + fillWidth,
+                layout.sliderTrackRect.bottom,
+            };
+            brush->SetColor(snap.muted ? D2D1::ColorF(0.65f, 0.65f, 0.68f, 0.70f)
+                                       : D2D1::ColorF(0.30f, 0.76f, 1.0f, 1.0f));
+            d2dContext_->FillRoundedRectangle(ToRounded(fillRect, trackRadius), brush.Get());
+        }
+
+        const float thumbX = layout.sliderTrackRect.left + fillWidth;
+        const float thumbY = (layout.sliderTrackRect.top + layout.sliderTrackRect.bottom) * 0.5f;
+        const float thumbR = (snap.hoveredControl == OverlayControlId::VolumeSlider
+                              || snap.pressedControl == OverlayControlId::VolumeSlider)
+            ? 6.0f * scale : 5.0f * scale;
+        brush->SetColor(D2D1::ColorF(0.98f, 0.98f, 1.0f, 1.0f));
+        d2dContext_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, thumbY), thumbR, thumbR), brush.Get());
+
+        // Audio output selector pill
+        if (layout.showAudioOutput) {
+            if (snap.pressedControl == OverlayControlId::AudioOutput) {
+                brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.20f));
+            } else if (snap.hoveredControl == OverlayControlId::AudioOutput) {
+                brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f));
+            } else {
+                brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.08f));
+            }
+            d2dContext_->FillRoundedRectangle(ToRounded(layout.audioOutputBtn, btnRadius), brush.Get());
+
+            ComPtr<IDWriteTextFormat> textFormat;
+            if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
+                    L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL, 11.5f * scale, L"", &textFormat))) {
+                textFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+                textFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                textFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                ComPtr<IDWriteInlineObject> ellipsis;
+                if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(textFormat.Get(), &ellipsis))) {
+                    textFormat->SetTrimming(&trimming, ellipsis.Get());
+                }
+                const std::wstring& label = snap.audioDeviceLabel.empty() ? L"Sistema" : snap.audioDeviceLabel;
+                brush->SetColor(D2D1::ColorF(0.95f, 0.96f, 0.98f, 0.95f));
+                const D2D1_RECT_F textRect = D2D1::RectF(
+                    layout.audioOutputBtn.left + 8.0f * scale,
+                    layout.audioOutputBtn.top,
+                    layout.audioOutputBtn.right - 18.0f * scale,
+                    layout.audioOutputBtn.bottom);
+                d2dContext_->DrawTextW(label.c_str(), static_cast<UINT32>(label.size()),
+                                       textFormat.Get(), textRect, brush.Get());
+            }
+
+            // Downward chevron
+            const float chevX = layout.audioOutputBtn.right - 11.0f * scale;
+            const float chevY = (layout.audioOutputBtn.top + layout.audioOutputBtn.bottom) * 0.5f;
+            brush->SetColor(D2D1::ColorF(0.85f, 0.87f, 0.92f, 0.9f));
+            d2dContext_->DrawLine(D2D1::Point2F(chevX - 3.0f * scale, chevY - 1.5f * scale),
+                                  D2D1::Point2F(chevX, chevY + 1.8f * scale),
+                                  brush.Get(), 1.4f * scale);
+            d2dContext_->DrawLine(D2D1::Point2F(chevX, chevY + 1.8f * scale),
+                                  D2D1::Point2F(chevX + 3.0f * scale, chevY - 1.5f * scale),
+                                  brush.Get(), 1.4f * scale);
+        }
+
+        // Pin (Always-on-Top mini-monitor), HUD, Info, Fullscreen
+        DrawButtonBackdrop(d2dContext_.Get(), brush.Get(), layout.pinBtn, btnRadius,
+                           OverlayControlId::PinMiniMonitor, snap.hoveredControl, snap.pressedControl);
+        DrawPinIcon(d2dContext_.Get(), brush.Get(), layout.pinBtn, scale, snap.miniMonitorActive);
+
+        DrawButtonBackdrop(d2dContext_.Get(), brush.Get(), layout.hudBtn, btnRadius,
+                           OverlayControlId::ToggleHud, snap.hoveredControl, snap.pressedControl);
+        DrawHudGaugeIcon(d2dContext_.Get(), brush.Get(), layout.hudBtn, scale, snap.hudVisible);
+
+        DrawButtonBackdrop(d2dContext_.Get(), brush.Get(), layout.infoBtn, btnRadius,
+                           OverlayControlId::Info, snap.hoveredControl, snap.pressedControl);
+        DrawInfoIcon(d2dContext_.Get(), brush.Get(), layout.infoBtn, scale);
+
+        DrawButtonBackdrop(d2dContext_.Get(), brush.Get(), layout.fullscreenBtn, btnRadius,
+                           OverlayControlId::Fullscreen, snap.hoveredControl, snap.pressedControl);
+        DrawFullscreenIcon(d2dContext_.Get(), brush.Get(), layout.fullscreenBtn, scale, snap.fullscreenActive);
+    }
+
+    d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
+    d2dContext_->PopAxisAlignedClip();
+    const HRESULT endHr = d2dContext_->EndDraw();
+    d2dContext_->SetTarget(nullptr);
+    barSurface_->EndDraw();
+
+    if (SUCCEEDED(endHr)) {
+        barVisual_->SetOffsetX(static_cast<float>(layout.barWindowRect.left));
+        barVisual_->SetOffsetY(static_cast<float>(layout.barWindowRect.top));
+        return true;
+    }
+    return false;
+}
+
+bool D3D11Renderer::DrawHudSurface(const OverlaySnapshot& snap, const OverlayLayout& layout) {
+    if (!dcompDevice_ || !d2dContext_ || !dwriteFactory_ || !hudVisual_) {
+        return false;
+    }
+    const uint32_t w = static_cast<uint32_t>(layout.hudWindowRect.right - layout.hudWindowRect.left);
+    const uint32_t h = static_cast<uint32_t>(layout.hudWindowRect.bottom - layout.hudWindowRect.top);
+    if (w == 0 || h == 0) {
+        return false;
+    }
+
+    if (!hudSurface_ || hudSurfW_ != w || hudSurfH_ != h) {
+        hudVisual_->SetContent(nullptr);
+        hudSurface_.Reset();
+        if (FAILED(dcompDevice_->CreateSurface(w, h, DXGI_FORMAT_B8G8R8A8_UNORM,
+                                               DXGI_ALPHA_MODE_PREMULTIPLIED, &hudSurface_))) {
+            hudSurfW_ = 0;
+            hudSurfH_ = 0;
+            return false;
+        }
+        hudSurfW_ = w;
+        hudSurfH_ = h;
+        hudVisual_->SetContent(hudSurface_.Get());
+    }
+
+    ComPtr<IDXGISurface> dxgiSurface;
+    POINT offset{};
+    HRESULT hr = hudSurface_->BeginDraw(nullptr, IID_PPV_ARGS(&dxgiSurface), &offset);
+    if (FAILED(hr) || !dxgiSurface) {
+        return false;
+    }
+
+    D2D1_BITMAP_PROPERTIES1 bp{};
+    bp.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
+    bp.dpiX = 96.0f;
+    bp.dpiY = 96.0f;
+    bp.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+
+    ComPtr<ID2D1Bitmap1> targetBitmap;
+    hr = d2dContext_->CreateBitmapFromDxgiSurface(dxgiSurface.Get(), &bp, &targetBitmap);
+    if (FAILED(hr) || !targetBitmap) {
+        hudSurface_->EndDraw();
+        return false;
+    }
+
+    d2dContext_->SetTarget(targetBitmap.Get());
+    d2dContext_->SetDpi(96.0f, 96.0f);
+    d2dContext_->BeginDraw();
+
+    const float ox = static_cast<float>(offset.x);
+    const float oy = static_cast<float>(offset.y);
+    const float fw = static_cast<float>(w);
+    const float fh = static_cast<float>(h);
+    d2dContext_->PushAxisAlignedClip(D2D1::RectF(ox, oy, ox + fw, oy + fh), D2D1_ANTIALIAS_MODE_ALIASED);
+    d2dContext_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    d2dContext_->SetTransform(D2D1::Matrix3x2F::Translation(ox, oy));
+
+    ComPtr<ID2D1SolidColorBrush> brush;
+    if (SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f), &brush))) {
+        const float scale = layout.dpiScale;
+        brush->SetColor(D2D1::ColorF(0.09f, 0.09f, 0.10f, 0.85f));
+        const D2D1_ROUNDED_RECT bg = D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, fw - 0.5f, fh - 0.5f),
+                                                       layout.hudCornerRadius, layout.hudCornerRadius);
+        d2dContext_->FillRoundedRectangle(bg, brush.Get());
+        brush->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f));
+        d2dContext_->DrawRoundedRectangle(bg, brush.Get(), 1.0f * scale);
+
+        ComPtr<IDWriteTextFormat> textFormat;
+        if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
+                L"Consolas", nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL, 11.5f * scale, L"", &textFormat))) {
+            textFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            textFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            textFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+            ComPtr<IDWriteInlineObject> ellipsis;
+            if (SUCCEEDED(dwriteFactory_->CreateEllipsisTrimmingSign(textFormat.Get(), &ellipsis))) {
+                textFormat->SetTrimming(&trimming, ellipsis.Get());
+            }
+            brush->SetColor(D2D1::ColorF(0.96f, 0.97f, 0.99f, 0.96f));
+            const D2D1_RECT_F textRect = D2D1::RectF(10.0f * scale, 0.0f, fw - 10.0f * scale, fh);
+            d2dContext_->DrawTextW(snap.hudText.c_str(), static_cast<UINT32>(snap.hudText.size()),
+                                   textFormat.Get(), textRect, brush.Get());
+        }
+    }
+
+    d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
+    d2dContext_->PopAxisAlignedClip();
+    const HRESULT endHr = d2dContext_->EndDraw();
+    d2dContext_->SetTarget(nullptr);
+    hudSurface_->EndDraw();
+
+    if (SUCCEEDED(endHr)) {
+        hudVisual_->SetOffsetX(static_cast<float>(layout.hudWindowRect.left));
+        hudVisual_->SetOffsetY(static_cast<float>(layout.hudWindowRect.top));
+        return true;
+    }
+    return false;
+}
+
+void D3D11Renderer::UpdateOverlayVisuals() {
+    if (!dcompDevice_ || !rootVisual_) {
+        return;
+    }
+
+    OverlaySnapshot snap{};
+    AcquireSRWLockShared(&overlayLock_);
+    snap = overlaySnapshot_;
+    ReleaseSRWLockShared(&overlayLock_);
+
+    const UINT dpi = currentDpi_.load(std::memory_order_acquire);
+    const OverlayLayout layout = ComputeOverlayLayout(swapChainWidth_, swapChainHeight_, dpi, snap.hudVisible);
+    const bool wantBar = snap.barVisible && layout.barFits;
+    const bool wantHud = snap.hudVisible && layout.hudFits && !snap.hudText.empty();
+
+    bool needCommit = false;
+
+    // GPU opacity via IDCompositionEffectGroup on rootVisual_ when using Composition SwapChain
+    const float targetOpacity = swapChainIsComposition_ ? desiredOpacity_.load(std::memory_order_acquire) : 1.0f;
+    if (std::fabs(targetOpacity - appliedOpacity_) > 0.001f) {
+        if (targetOpacity < 0.999f) {
+            if (!opacityEffectGroup_) {
+                dcompDevice_->CreateEffectGroup(&opacityEffectGroup_);
+            }
+            if (opacityEffectGroup_) {
+                opacityEffectGroup_->SetOpacity(targetOpacity);
+                rootVisual_->SetEffect(opacityEffectGroup_.Get());
+                appliedOpacity_ = targetOpacity;
+                needCommit = true;
+            }
+        } else {
+            rootVisual_->SetEffect(nullptr);
+            opacityEffectGroup_.Reset();
+            appliedOpacity_ = 1.0f;
+            needCommit = true;
+        }
+    }
+
+    // In tearing HWND mode, bind dcompTarget_ ONLY when an overlay visual is active;
+    // release it completely when overlays are hidden so DWM keeps pure Independent Flip.
+    if (!swapChainIsComposition_) {
+        if ((wantBar || wantHud) && !dcompTarget_ && hwnd_) {
+            if (SUCCEEDED(dcompDevice_->CreateTargetForHwnd(hwnd_, TRUE, &dcompTarget_))) {
+                dcompTarget_->SetRoot(rootVisual_.Get());
+                needCommit = true;
+            }
+        }
+    }
+
+    if (wantBar && (dcompTarget_ != nullptr)) {
+        if (DrawFloatingBarSurface(snap, layout)) {
+            if (!barAttached_ && barVisual_) {
+                rootVisual_->AddVisual(barVisual_.Get(), FALSE, nullptr);
+                barAttached_ = true;
+            }
+            needCommit = true;
+        }
+    } else {
+        if (barAttached_ && barVisual_) {
+            rootVisual_->RemoveVisual(barVisual_.Get());
+            barAttached_ = false;
+            needCommit = true;
+        }
+        if (barVisual_) {
+            barVisual_->SetContent(nullptr);
+        }
+        if (barSurface_) {
+            barSurface_.Reset();
+            barSurfW_ = 0;
+            barSurfH_ = 0;
+            needCommit = true;
+        }
+    }
+
+    if (wantHud && (dcompTarget_ != nullptr)) {
+        if (DrawHudSurface(snap, layout)) {
+            if (!hudAttached_ && hudVisual_) {
+                rootVisual_->AddVisual(hudVisual_.Get(), FALSE, nullptr);
+                hudAttached_ = true;
+            }
+            needCommit = true;
+        }
+    } else {
+        if (hudAttached_ && hudVisual_) {
+            rootVisual_->RemoveVisual(hudVisual_.Get());
+            hudAttached_ = false;
+            needCommit = true;
+        }
+        if (hudVisual_) {
+            hudVisual_->SetContent(nullptr);
+        }
+        if (hudSurface_) {
+            hudSurface_.Reset();
+            hudSurfW_ = 0;
+            hudSurfH_ = 0;
+            needCommit = true;
+        }
+    }
+
+    if (!swapChainIsComposition_ && !barAttached_ && !hudAttached_ && dcompTarget_) {
+        dcompTarget_->SetRoot(nullptr);
+        dcompDevice_->Commit();
+        dcompTarget_.Reset();
+        needCommit = false;
+    }
+
+    if (needCommit) {
+        dcompDevice_->Commit();
+    }
 }
 
 bool D3D11Renderer::UploadYuy2Frame(const FrameSlot& slot) {
@@ -792,48 +1511,56 @@ void D3D11Renderer::DrawStatusAndPresent() {
         return;
     }
 
-    const int width = static_cast<int>(swapChainWidth_);
-    const int height = static_cast<int>(swapChainHeight_);
+    bool drewD2D = false;
+    if (d2dContext_ && dwriteFactory_) {
+        ComPtr<IDXGISurface> dxgiBackBuffer;
+        if (SUCCEEDED(backBuffer.As(&dxgiBackBuffer))) {
+            D2D1_BITMAP_PROPERTIES1 bp{};
+            bp.pixelFormat.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            bp.pixelFormat.alphaMode = D2D1_ALPHA_MODE_IGNORE;
+            bp.dpiX = 96.0f;
+            bp.dpiY = 96.0f;
+            bp.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
 
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = width;
-    bmi.bmiHeader.biHeight = -height;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
+            ComPtr<ID2D1Bitmap1> targetBitmap;
+            if (SUCCEEDED(d2dContext_->CreateBitmapFromDxgiSurface(dxgiBackBuffer.Get(), &bp, &targetBitmap))) {
+                context_->OMSetRenderTargets(0, nullptr, nullptr);
+                d2dContext_->SetTarget(targetBitmap.Get());
+                d2dContext_->SetDpi(96.0f, 96.0f);
+                d2dContext_->SetTransform(D2D1::Matrix3x2F::Identity());
+                d2dContext_->BeginDraw();
+                d2dContext_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f));
 
-    void* dibBits = nullptr;
-    HDC memDC = CreateCompatibleDC(nullptr);
-    HBITMAP dib = memDC ? CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &dibBits, nullptr, 0) : nullptr;
-    if (memDC && dib && dibBits) {
-        HGDIOBJ oldBmp = SelectObject(memDC, dib);
-        RECT area{0, 0, width, height};
-        FillRect(memDC, &area, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        if (!text.empty()) {
-            SetBkMode(memDC, TRANSPARENT);
-            SetTextColor(memDC, RGB(245, 245, 245));
-            HGDIOBJ oldFont = SelectObject(memDC, GetStockObject(DEFAULT_GUI_FONT));
-            DrawTextW(memDC, text.c_str(), -1, &area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(memDC, oldFont);
+                if (!text.empty()) {
+                    const UINT dpi = currentDpi_.load(std::memory_order_acquire);
+                    const float fontSize = 16.0f * static_cast<float>(dpi > 0 ? dpi : 96u) / 96.0f;
+                    ComPtr<IDWriteTextFormat> textFormat;
+                    ComPtr<ID2D1SolidColorBrush> textBrush;
+                    if (SUCCEEDED(dwriteFactory_->CreateTextFormat(
+                            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                            DWRITE_FONT_STRETCH_NORMAL, fontSize, L"", &textFormat))
+                        && SUCCEEDED(d2dContext_->CreateSolidColorBrush(D2D1::ColorF(0.95f, 0.95f, 0.96f, 1.0f), &textBrush))) {
+                        textFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                        textFormat->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                        const D2D1_RECT_F layoutRect = D2D1::RectF(
+                            16.0f, 0.0f,
+                            static_cast<float>(swapChainWidth_) - 16.0f,
+                            static_cast<float>(swapChainHeight_));
+                        d2dContext_->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()),
+                                               textFormat.Get(), layoutRect, textBrush.Get());
+                    }
+                }
+                drewD2D = SUCCEEDED(d2dContext_->EndDraw());
+                d2dContext_->SetTarget(nullptr);
+            }
         }
-        GdiFlush();
+    }
 
-        context_->OMSetRenderTargets(0, nullptr, nullptr);
-        context_->UpdateSubresource(backBuffer.Get(), 0, nullptr, dibBits, swapChainWidth_ * 4u, 0);
-        SelectObject(memDC, oldBmp);
-    } else if (backBufferRtv_) {
+    if (!drewD2D && backBufferRtv_) {
         constexpr float kBlack[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         ID3D11RenderTargetView* rtv = backBufferRtv_.Get();
         context_->OMSetRenderTargets(1, &rtv, nullptr);
         context_->ClearRenderTargetView(rtv, kBlack);
-    }
-
-    if (dib) {
-        DeleteObject(dib);
-    }
-    if (memDC) {
-        DeleteDC(memDC);
     }
 
     // Present with standard VSync (valid on both tearing and non-tearing Flip-Discard SwapChains).
@@ -887,6 +1614,12 @@ void D3D11Renderer::RenderLoop() {
             if (!ResizeSwapChain(targetW, targetH)) {
                 continue;
             }
+        }
+
+        const bool needOverlayUpdate = overlayDirty_.exchange(false, std::memory_order_acq_rel)
+            || opacityDirty_.exchange(false, std::memory_order_acq_rel);
+        if (needOverlayUpdate) {
+            UpdateOverlayVisuals();
         }
 
         if (!isActive) {

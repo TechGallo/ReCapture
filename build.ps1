@@ -8,6 +8,8 @@ $buildDirectory = Join-Path $PSScriptRoot 'build'
 $source = Join-Path $PSScriptRoot 'main.cpp'
 $sinkSource = Join-Path $PSScriptRoot 'dshow_sink.cpp'
 $rendererSource = Join-Path $PSScriptRoot 'd3d11_renderer.cpp'
+$prefsSource = Join-Path $PSScriptRoot 'viewer_prefs.cpp'
+$layoutSource = Join-Path $PSScriptRoot 'overlay_layout.cpp'
 $resourceSource = Join-Path $PSScriptRoot 'ReCapture.rc'
 $resourceObject = Join-Path $buildDirectory 'ReCapture.res.o'
 $output = Join-Path $buildDirectory 'ReCapture.exe'
@@ -61,9 +63,9 @@ try {
 }
 
 & $Compiler --target=x86_64-w64-windows-gnu -std=c++17 -O2 -Wall -Wextra -Wformat `
-    -DUNICODE -D_UNICODE -DNOMINMAX -DWIN32_LEAN_AND_MEAN -municode -mwindows -static `
-    $source $sinkSource $rendererSource $resourceObject -o $output `
-    -lole32 -loleaut32 -lstrmiids -luser32 -lgdi32 -lshell32 -ld3d11 -ldxgi -ld3dcompiler_47 -luuid
+    -DUNICODE -D_UNICODE -DNOMINMAX -DWIN32_LEAN_AND_MEAN -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -municode -mwindows -static `
+    $source $sinkSource $rendererSource $prefsSource $layoutSource $resourceObject -o $output `
+    -lole32 -loleaut32 -lstrmiids -luser32 -lgdi32 -lshell32 -ladvapi32 -ld3d11 -ldxgi -ld3dcompiler_47 -ldcomp -ld2d1 -ldwrite -ldwmapi -luuid
 if ($LASTEXITCODE -ne 0) {
     throw "El compilador terminó con código $LASTEXITCODE."
 }

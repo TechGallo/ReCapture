@@ -2,5 +2,6 @@
 #define RECAPTURE_RESOURCE_H
 
 #define IDI_RECAPTURE 101
+#define IDR_RECAPTURE_MANIFEST 1
 
 #endif
