@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <string>
 #include <thread>
 
 #include "dshow_sink.h"
@@ -22,6 +23,10 @@ public:
         bool tearingSupported = false;
         bool tearingActive = false;
         bool tearingRequested = false;
+        int currentWidth = 0;
+        int currentHeight = 0;
+        uint64_t textureReallocations = 0;
+        uint64_t swapChainCreations = 0;
     };
 
     D3D11Renderer() = default;
@@ -37,6 +42,10 @@ public:
     void SetWindowSize(uint32_t width, uint32_t height, bool minimized);
     void SetFullscreen(bool fullscreen);
     bool ToggleAllowTearing();
+    void SetFrameActivityNotification(UINT message);
+    void SetStatusText(const wchar_t* text);
+    void RearmFrameActivityNotification();
+    bool HasRecentPresentedFrame(uint64_t maxAgeMs) const;
 
     void ResetMetrics();
     uint64_t PresentedFrames() const;
@@ -45,11 +54,13 @@ public:
 private:
     bool CreateDeviceResources();
     void ReleaseDeviceResources();
+    void DrainGpuCommands();
     bool RecreateSwapChain(uint32_t width, uint32_t height, bool useTearing);
     bool ResizeSwapChain(uint32_t width, uint32_t height);
     void DestroySwapChain(bool invalidateWindow);
     bool UploadYuy2Frame(const FrameSlot& slot);
     void DrawAndPresent(int64_t frameReceiveQpc);
+    void DrawStatusAndPresent();
     void RenderLoop();
 
     HWND hwnd_ = nullptr;
@@ -82,6 +93,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> constantBuffer_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> sourceTexture_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sourceSrv_;
+    Microsoft::WRL::ComPtr<ID3D11Query> gpuDrainQuery_;
 
     uint32_t swapChainWidth_ = 0;
     uint32_t swapChainHeight_ = 0;
@@ -90,14 +102,26 @@ private:
     bool swapChainUsingTearing_ = false;
     int srcWidth_ = 0;
     int srcHeight_ = 0;
+    int srcAspectNum_ = 0;
+    int srcAspectDen_ = 0;
     bool hasUploadedFrame_ = false;
     bool repaintAfterResize_ = false;
 
     LARGE_INTEGER qpcFreq_{};
     mutable SRWLOCK metricsLock_ = SRWLOCK_INIT;
+    mutable SRWLOCK statusLock_ = SRWLOCK_INIT;
+    std::wstring statusText_;
+    std::atomic<bool> statusDirty_{true};
+    std::atomic<UINT> frameActivityMsg_{0};
+    std::atomic<bool> frameActivityNotified_{false};
+    std::atomic<int64_t> lastPresentedQpc_{0};
     std::atomic<uint64_t> presentedFrames_{0};
     std::atomic<UINT> statsBufferCount_{0};
     std::atomic<bool> statsTearingActive_{false};
+    std::atomic<int> statsSrcWidth_{0};
+    std::atomic<int> statsSrcHeight_{0};
+    std::atomic<uint64_t> textureReallocations_{0};
+    std::atomic<uint64_t> swapChainCreations_{0};
     uint64_t latencySamples_ = 0;
     double latencySumMs_ = 0.0;
     double maxLatencyMs_ = 0.0;

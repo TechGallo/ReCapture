@@ -41,38 +41,114 @@ HRESULT CopyMediaTypeFields(AM_MEDIA_TYPE& dst, const AM_MEDIA_TYPE& src) {
     return S_OK;
 }
 
-bool ParseYuy2Format(const AM_MEDIA_TYPE& mt, int& width, int& height, int& stride) {
+struct ParsedYuy2Format {
+    int width = 0;
+    int height = 0;
+    int bufferWidth = 0;
+    int bufferHeight = 0;
+    int stride = 0;
+    int srcLeft = 0;
+    int srcTop = 0;
+    int aspectNum = 0;
+    int aspectDen = 0;
+    int64_t frameTime = 0;
+};
+
+bool AreSameComObject(IUnknown* a, IUnknown* b) {
+    if (a == b) {
+        return a != nullptr;
+    }
+    if (!a || !b) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<IUnknown> unkA;
+    Microsoft::WRL::ComPtr<IUnknown> unkB;
+    if (FAILED(a->QueryInterface(IID_PPV_ARGS(&unkA)))
+        || FAILED(b->QueryInterface(IID_PPV_ARGS(&unkB)))) {
+        return false;
+    }
+    return unkA.Get() == unkB.Get();
+}
+
+bool ParseYuy2Format(const AM_MEDIA_TYPE& mt, ParsedYuy2Format& out) {
     if (mt.majortype != MEDIATYPE_Video || mt.subtype != MEDIASUBTYPE_YUY2 || !mt.pbFormat) {
         return false;
     }
+
     const BITMAPINFOHEADER* bih = nullptr;
+    RECT rcSource{};
+    int64_t avgTimePerFrame = 0;
+    DWORD pictAspectX = 0;
+    DWORD pictAspectY = 0;
+
     if (mt.formattype == FORMAT_VideoInfo && mt.cbFormat >= sizeof(VIDEOINFOHEADER)) {
-        bih = &reinterpret_cast<const VIDEOINFOHEADER*>(mt.pbFormat)->bmiHeader;
+        const auto& vih = *reinterpret_cast<const VIDEOINFOHEADER*>(mt.pbFormat);
+        bih = &vih.bmiHeader;
+        rcSource = vih.rcSource;
+        avgTimePerFrame = vih.AvgTimePerFrame;
     } else if (mt.formattype == FORMAT_VideoInfo2 && mt.cbFormat >= sizeof(VIDEOINFOHEADER2)) {
-        bih = &reinterpret_cast<const VIDEOINFOHEADER2*>(mt.pbFormat)->bmiHeader;
+        const auto& vih2 = *reinterpret_cast<const VIDEOINFOHEADER2*>(mt.pbFormat);
+        bih = &vih2.bmiHeader;
+        rcSource = vih2.rcSource;
+        avgTimePerFrame = vih2.AvgTimePerFrame;
+        pictAspectX = vih2.dwPictAspectRatioX;
+        pictAspectY = vih2.dwPictAspectRatioY;
     } else {
         return false;
     }
 
-    const int w = bih->biWidth;
-    const int h = bih->biHeight < 0 ? -bih->biHeight : bih->biHeight;
-    if (w <= 0 || (w % 2) != 0 || h <= 0) {
+    const int surfW = bih->biWidth < 0 ? -bih->biWidth : bih->biWidth;
+    const int surfH = bih->biHeight < 0 ? -bih->biHeight : bih->biHeight;
+    if (surfW < 2 || (surfW % 2) != 0 || surfH < 2) {
         return false;
     }
 
-    const int minStride = w * 2;
-    int computedStride = minStride;
-    if (bih->biSizeImage >= static_cast<DWORD>(minStride) * static_cast<DWORD>(h)
-        && (bih->biSizeImage % static_cast<DWORD>(h)) == 0) {
-        const int candidate = static_cast<int>(bih->biSizeImage / static_cast<DWORD>(h));
-        if (candidate >= minStride) {
-            computedStride = candidate;
+    // Separate surface row stride from visible rcSource dimensions so downscaling within a
+    // larger allocator never miscalculates YUY2 row pitch.
+    const int minSurfStride = surfW * 2;
+    int surfStride = minSurfStride;
+    if (bih->biSizeImage >= static_cast<DWORD>(minSurfStride) * static_cast<DWORD>(surfH)
+        && (bih->biSizeImage % static_cast<DWORD>(surfH)) == 0) {
+        const int candidate = static_cast<int>(bih->biSizeImage / static_cast<DWORD>(surfH));
+        if (candidate >= minSurfStride) {
+            surfStride = candidate;
         }
     }
 
-    width = w;
-    height = h;
-    stride = computedStride;
+    int visLeft = 0;
+    int visTop = 0;
+    int visW = surfW;
+    int visH = surfH;
+    if (rcSource.right > rcSource.left && rcSource.bottom > rcSource.top) {
+        if (rcSource.left < 0 || rcSource.top < 0 || rcSource.right > surfW || rcSource.bottom > surfH) {
+            return false;
+        }
+        visLeft = rcSource.left & ~1;
+        visTop = rcSource.top;
+        visW = (rcSource.right - visLeft) & ~1;
+        visH = rcSource.bottom - visTop;
+        if (visW < 2 || visH < 2) {
+            return false;
+        }
+    }
+
+    int aspectNum = visW;
+    int aspectDen = visH;
+    if (mt.formattype == FORMAT_VideoInfo2 && pictAspectX > 0 && pictAspectY > 0) {
+        aspectNum = static_cast<int>(pictAspectX);
+        aspectDen = static_cast<int>(pictAspectY);
+    }
+
+    out.width = visW;
+    out.height = visH;
+    out.bufferWidth = surfW;
+    out.bufferHeight = surfH;
+    out.stride = surfStride;
+    out.srcLeft = visLeft;
+    out.srcTop = visTop;
+    out.aspectNum = aspectNum;
+    out.aspectDen = aspectDen;
+    out.frameTime = avgTimePerFrame;
     return true;
 }
 
@@ -228,7 +304,7 @@ private:
 
 class D3D11VideoSinkFilter;
 
-class D3D11VideoSinkPin final : public IPin, public IMemInputPin {
+class D3D11VideoSinkPin final : public IPin, public IMemInputPin, public IPinConnection {
 public:
     D3D11VideoSinkPin(D3D11VideoSinkFilter* filter, LatestFrameMailbox* mailbox)
         : filter_(filter), mailbox_(mailbox) {}
@@ -254,39 +330,68 @@ public:
         if (!pConnector || !pmt) {
             return E_POINTER;
         }
-        if (connectedPin_) {
-            return VFW_E_ALREADY_CONNECTED;
-        }
-        int w = 0;
-        int h = 0;
-        int s = 0;
-        if (!ParseYuy2Format(*pmt, w, h, s)) {
+        ParsedYuy2Format parsed{};
+        if (!ParseYuy2Format(*pmt, parsed)) {
             return VFW_E_TYPE_NOT_ACCEPTED;
         }
+
         AM_MEDIA_TYPE copy{};
         const HRESULT hr = CopyMediaTypeFields(copy, *pmt);
         if (FAILED(hr)) {
             return hr;
         }
-        FreeMediaTypeFields(connectedMediaType_);
+
+        Microsoft::WRL::ComPtr<IPin> existingPin;
+        AcquireSRWLockShared(&pinLock_);
+        existingPin = connectedPin_;
+        ReleaseSRWLockShared(&pinLock_);
+
+        if (existingPin && !AreSameComObject(existingPin.Get(), pConnector)) {
+            FreeMediaTypeFields(copy);
+            return VFW_E_ALREADY_CONNECTED;
+        }
+
+        AM_MEDIA_TYPE oldMt{};
+        Microsoft::WRL::ComPtr<IPin> oldPin;
+        AcquireSRWLockExclusive(&pinLock_);
+        if (connectedPin_ && connectedPin_.Get() != existingPin.Get() && connectedPin_.Get() != pConnector) {
+            ReleaseSRWLockExclusive(&pinLock_);
+            FreeMediaTypeFields(copy);
+            return VFW_E_ALREADY_CONNECTED;
+        }
+        oldMt = connectedMediaType_;
         connectedMediaType_ = copy;
+        oldPin = std::move(connectedPin_);
         connectedPin_ = pConnector;
-        width_ = w;
-        height_ = h;
-        stride_ = s;
+        format_ = parsed;
+        ReleaseSRWLockExclusive(&pinLock_);
+
+        FreeMediaTypeFields(oldMt);
+        oldPin.Reset();
+        existingPin.Reset();
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE Disconnect() override {
+        Microsoft::WRL::ComPtr<IPin> oldPin;
+        Microsoft::WRL::ComPtr<IMemAllocator> oldAllocator;
+        AM_MEDIA_TYPE oldMt{};
+
+        AcquireSRWLockExclusive(&pinLock_);
         if (!connectedPin_) {
+            ReleaseSRWLockExclusive(&pinLock_);
             return S_FALSE;
         }
-        connectedPin_.Reset();
-        allocator_.Reset();
-        FreeMediaTypeFields(connectedMediaType_);
-        width_ = 0;
-        height_ = 0;
-        stride_ = 0;
+        oldPin = std::move(connectedPin_);
+        oldAllocator = std::move(allocator_);
+        oldMt = connectedMediaType_;
+        std::memset(&connectedMediaType_, 0, sizeof(connectedMediaType_));
+        format_ = {};
+        ReleaseSRWLockExclusive(&pinLock_);
+
+        FreeMediaTypeFields(oldMt);
+        oldAllocator.Reset();
+        oldPin.Reset();
         return S_OK;
     }
 
@@ -294,12 +399,15 @@ public:
         if (!pPin) {
             return E_POINTER;
         }
-        if (!connectedPin_) {
+        Microsoft::WRL::ComPtr<IPin> pin;
+        AcquireSRWLockShared(&pinLock_);
+        pin = connectedPin_;
+        ReleaseSRWLockShared(&pinLock_);
+        if (!pin) {
             *pPin = nullptr;
             return VFW_E_NOT_CONNECTED;
         }
-        *pPin = connectedPin_.Get();
-        (*pPin)->AddRef();
+        *pPin = pin.Detach();
         return S_OK;
     }
 
@@ -307,11 +415,15 @@ public:
         if (!pmt) {
             return E_POINTER;
         }
+        AcquireSRWLockShared(&pinLock_);
         if (!connectedPin_) {
+            ReleaseSRWLockShared(&pinLock_);
             std::memset(pmt, 0, sizeof(*pmt));
             return VFW_E_NOT_CONNECTED;
         }
-        return CopyMediaTypeFields(*pmt, connectedMediaType_);
+        const HRESULT hr = CopyMediaTypeFields(*pmt, connectedMediaType_);
+        ReleaseSRWLockShared(&pinLock_);
+        return hr;
     }
 
     HRESULT STDMETHODCALLTYPE QueryPinInfo(PIN_INFO* pInfo) override;
@@ -341,10 +453,8 @@ public:
         if (!pmt) {
             return E_POINTER;
         }
-        int w = 0;
-        int h = 0;
-        int s = 0;
-        return ParseYuy2Format(*pmt, w, h, s) ? S_OK : S_FALSE;
+        ParsedYuy2Format parsed{};
+        return ParseYuy2Format(*pmt, parsed) ? S_OK : S_FALSE;
     }
 
     HRESULT STDMETHODCALLTYPE EnumMediaTypes(IEnumMediaTypes** ppEnum) override {
@@ -360,11 +470,21 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE EndOfStream() override {
+        AcquireSRWLockExclusive(&pinLock_);
+        HANDLE ev = eosEvent_;
+        eosEvent_ = nullptr;
+        ReleaseSRWLockExclusive(&pinLock_);
+        if (ev) {
+            SetEvent(ev);
+        }
         return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE BeginFlush() override {
         flushing_.store(true, std::memory_order_release);
+        if (mailbox_) {
+            mailbox_->ClearPending();
+        }
         return S_OK;
     }
 
@@ -377,6 +497,30 @@ public:
         return S_OK;
     }
 
+    // IPinConnection
+    HRESULT STDMETHODCALLTYPE DynamicQueryAccept(const AM_MEDIA_TYPE* pmt) override {
+        if (!pmt) {
+            return E_POINTER;
+        }
+        ParsedYuy2Format parsed{};
+        return ParseYuy2Format(*pmt, parsed) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+    }
+
+    HRESULT STDMETHODCALLTYPE NotifyEndOfStream(HANDLE hNotifyEvent) override {
+        AcquireSRWLockExclusive(&pinLock_);
+        eosEvent_ = hNotifyEvent;
+        ReleaseSRWLockExclusive(&pinLock_);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE IsEndPin() override {
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DynamicDisconnect() override {
+        return Disconnect();
+    }
+
     // IMemInputPin
     HRESULT STDMETHODCALLTYPE GetAllocator(IMemAllocator** ppAllocator) override {
         if (ppAllocator) {
@@ -386,7 +530,12 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE NotifyAllocator(IMemAllocator* pAllocator, BOOL) override {
+        Microsoft::WRL::ComPtr<IMemAllocator> oldAllocator;
+        AcquireSRWLockExclusive(&pinLock_);
+        oldAllocator = std::move(allocator_);
         allocator_ = pAllocator;
+        ReleaseSRWLockExclusive(&pinLock_);
+        oldAllocator.Reset();
         return S_OK;
     }
 
@@ -404,21 +553,38 @@ public:
 
         AM_MEDIA_TYPE* dynamicMt = nullptr;
         if (pSample->GetMediaType(&dynamicMt) == S_OK && dynamicMt != nullptr) {
-            int w = 0;
-            int h = 0;
-            int s = 0;
-            if (ParseYuy2Format(*dynamicMt, w, h, s)) {
-                FreeMediaTypeFields(connectedMediaType_);
-                CopyMediaTypeFields(connectedMediaType_, *dynamicMt);
-                width_ = w;
-                height_ = h;
-                stride_ = s;
+            ParsedYuy2Format parsed{};
+            const bool valid = ParseYuy2Format(*dynamicMt, parsed);
+            AM_MEDIA_TYPE copy{};
+            HRESULT copyHr = S_OK;
+            if (valid) {
+                copyHr = CopyMediaTypeFields(copy, *dynamicMt);
             }
             FreeMediaTypeFields(*dynamicMt);
             CoTaskMemFree(dynamicMt);
+
+            if (!valid) {
+                return VFW_E_TYPE_NOT_ACCEPTED;
+            }
+            if (FAILED(copyHr)) {
+                return copyHr;
+            }
+
+            AM_MEDIA_TYPE oldMt{};
+            AcquireSRWLockExclusive(&pinLock_);
+            oldMt = connectedMediaType_;
+            connectedMediaType_ = copy;
+            format_ = parsed;
+            ReleaseSRWLockExclusive(&pinLock_);
+            FreeMediaTypeFields(oldMt);
         }
 
-        if (width_ <= 0 || height_ <= 0) {
+        ParsedYuy2Format fmt{};
+        AcquireSRWLockShared(&pinLock_);
+        fmt = format_;
+        ReleaseSRWLockShared(&pinLock_);
+
+        if (fmt.width < 2 || fmt.height < 2) {
             return S_FALSE;
         }
 
@@ -436,16 +602,36 @@ public:
             return S_OK;
         }
 
-        int rowStride = stride_;
-        if ((actualLen % height_) == 0) {
-            const int candidate = static_cast<int>(actualLen / height_);
-            if (candidate >= width_ * 2) {
+        int rowStride = fmt.stride;
+        const size_t expectedSurfaceBytes = static_cast<size_t>(rowStride) * static_cast<size_t>(fmt.bufferHeight);
+        if (fmt.srcLeft == 0 && fmt.srcTop == 0 && static_cast<size_t>(actualLen) < expectedSurfaceBytes
+            && (actualLen % fmt.height) == 0) {
+            const int candidate = static_cast<int>(actualLen / fmt.height);
+            if (candidate >= fmt.width * 2) {
                 rowStride = candidate;
             }
         }
 
+        const size_t startOffset = static_cast<size_t>(fmt.srcTop) * static_cast<size_t>(rowStride)
+            + static_cast<size_t>(fmt.srcLeft) * 2;
+        const size_t neededBytes =
+            static_cast<size_t>(fmt.height - 1) * static_cast<size_t>(rowStride)
+            + static_cast<size_t>(fmt.width) * 2;
+        const size_t totalBytes = static_cast<size_t>(actualLen);
+        if (startOffset > totalBytes || neededBytes > totalBytes - startOffset) {
+            return S_OK;
+        }
+
         if (mailbox_) {
-            mailbox_->Publish(bytes, static_cast<size_t>(actualLen), width_, height_, rowStride, qpc.QuadPart);
+            mailbox_->Publish(bytes + startOffset,
+                              totalBytes - startOffset,
+                              fmt.width,
+                              fmt.height,
+                              rowStride,
+                              fmt.aspectNum,
+                              fmt.aspectDen,
+                              fmt.frameTime,
+                              qpc.QuadPart);
         }
         return S_OK;
     }
@@ -484,12 +670,12 @@ public:
 private:
     D3D11VideoSinkFilter* filter_ = nullptr;
     LatestFrameMailbox* mailbox_ = nullptr;
+    mutable SRWLOCK pinLock_ = SRWLOCK_INIT;
     Microsoft::WRL::ComPtr<IPin> connectedPin_;
     Microsoft::WRL::ComPtr<IMemAllocator> allocator_;
     AM_MEDIA_TYPE connectedMediaType_{};
-    int width_ = 0;
-    int height_ = 0;
-    int stride_ = 0;
+    ParsedYuy2Format format_{};
+    HANDLE eosEvent_ = nullptr;
     std::atomic<bool> active_{false};
     std::atomic<bool> flushing_{false};
 };
@@ -660,6 +846,11 @@ HRESULT STDMETHODCALLTYPE D3D11VideoSinkPin::QueryInterface(REFIID riid, void** 
         AddRef();
         return S_OK;
     }
+    if (IsEqualGUID(riid, IID_IPinConnection)) {
+        *ppvObject = static_cast<IPinConnection*>(this);
+        AddRef();
+        return S_OK;
+    }
     *ppvObject = nullptr;
     return E_NOINTERFACE;
 }
@@ -696,6 +887,13 @@ void LatestFrameMailbox::SetWakeEvent(HANDLE eventHandle) {
     }
 }
 
+void LatestFrameMailbox::SetFormatNotification(HWND hwnd, UINT message) {
+    AcquireSRWLockExclusive(&lock_);
+    formatNotifyHwnd_ = hwnd;
+    formatNotifyMessage_ = message;
+    ReleaseSRWLockExclusive(&lock_);
+}
+
 void LatestFrameMailbox::SetRenderingActive(bool active) {
     AcquireSRWLockExclusive(&lock_);
     renderingActive_ = active;
@@ -709,31 +907,94 @@ void LatestFrameMailbox::SetRenderingActive(bool active) {
     }
 }
 
+void LatestFrameMailbox::ClearPending() {
+    AcquireSRWLockExclusive(&lock_);
+    pendingSlot_ = -1;
+    ReleaseSRWLockExclusive(&lock_);
+}
+
 void LatestFrameMailbox::ResetMetrics() {
     receivedFrames_.store(0, std::memory_order_relaxed);
     droppedFrames_.store(0, std::memory_order_relaxed);
+    formatChanges_.store(0, std::memory_order_relaxed);
+    AcquireSRWLockExclusive(&lock_);
+    currentFormat_ = {};
+    ReleaseSRWLockExclusive(&lock_);
 }
 
-void LatestFrameMailbox::Publish(const uint8_t* src, size_t dataLen, int width, int height, int stride, int64_t receiveQpc) {
-    if (!src || width <= 0 || height <= 0 || stride < width * 2) {
+void LatestFrameMailbox::Publish(const uint8_t* src,
+                                 size_t dataLen,
+                                 int width,
+                                 int height,
+                                 int stride,
+                                 int aspectNum,
+                                 int aspectDen,
+                                 int64_t frameTime,
+                                 int64_t receiveQpc) {
+    if (!src || width < 2 || (width % 2) != 0 || height < 2 || stride < width * 2) {
         return;
     }
-    const size_t frameBytes = static_cast<size_t>(stride) * static_cast<size_t>(height);
-    if (dataLen < frameBytes) {
+    const size_t packedStride = static_cast<size_t>(width) * 2;
+    const size_t neededBytes = static_cast<size_t>(height - 1) * static_cast<size_t>(stride) + packedStride;
+    if (dataLen < neededBytes) {
         return;
     }
 
+    const size_t packedBytes = packedStride * static_cast<size_t>(height);
     FrameSlot& target = slots_[producerSlot_];
-    if (target.data.size() < frameBytes) {
-        target.data.resize(frameBytes);
+    if (target.data.size() != packedBytes) {
+        if (target.data.capacity() > packedBytes * 2) {
+            std::vector<uint8_t>(packedBytes).swap(target.data);
+        } else {
+            target.data.resize(packedBytes);
+        }
     }
-    std::memcpy(target.data.data(), src, frameBytes);
+
+    if (static_cast<size_t>(stride) == packedStride) {
+        std::memcpy(target.data.data(), src, packedBytes);
+    } else {
+        auto* dstBytes = target.data.data();
+        for (int y = 0; y < height; ++y) {
+            std::memcpy(dstBytes + static_cast<size_t>(y) * packedStride,
+                        src + static_cast<size_t>(y) * static_cast<size_t>(stride),
+                        packedStride);
+        }
+    }
+
+    const int effAspectNum = aspectNum > 0 ? aspectNum : width;
+    const int effAspectDen = aspectDen > 0 ? aspectDen : height;
+
     target.width = width;
     target.height = height;
-    target.stride = stride;
+    target.stride = static_cast<int>(packedStride);
+    target.aspectNum = effAspectNum;
+    target.aspectDen = effAspectDen;
+    target.frameTime = frameTime;
     target.receiveQpc = receiveQpc;
 
+    HWND notifyHwnd = nullptr;
+    UINT notifyMsg = 0;
+
     AcquireSRWLockExclusive(&lock_);
+    if (currentFormat_.width != width
+        || currentFormat_.height != height
+        || currentFormat_.aspectNum != effAspectNum
+        || currentFormat_.aspectDen != effAspectDen
+        || currentFormat_.frameTime != frameTime) {
+        if (currentFormat_.generation > 0) {
+            formatChanges_.fetch_add(1, std::memory_order_relaxed);
+        }
+        ++currentFormat_.generation;
+        currentFormat_.width = width;
+        currentFormat_.height = height;
+        currentFormat_.aspectNum = effAspectNum;
+        currentFormat_.aspectDen = effAspectDen;
+        currentFormat_.frameTime = frameTime;
+        notifyHwnd = formatNotifyHwnd_;
+        notifyMsg = formatNotifyMessage_;
+    }
+    target.formatGeneration = currentFormat_.generation;
+
     receivedFrames_.fetch_add(1, std::memory_order_relaxed);
     if (pendingSlot_ != -1) {
         if (renderingActive_) {
@@ -758,6 +1019,9 @@ void LatestFrameMailbox::Publish(const uint8_t* src, size_t dataLen, int width, 
 
     if (eventToSignal) {
         SetEvent(eventToSignal);
+    }
+    if (notifyHwnd && notifyMsg != 0) {
+        PostMessageW(notifyHwnd, notifyMsg, 0, 0);
     }
 }
 
@@ -785,6 +1049,17 @@ bool LatestFrameMailbox::HasPendingFrame() const {
     const bool hasPending = pendingSlot_ != -1;
     ReleaseSRWLockShared(&lock_);
     return hasPending;
+}
+
+StreamFormat LatestFrameMailbox::CurrentFormat() const {
+    AcquireSRWLockShared(&lock_);
+    const StreamFormat fmt = currentFormat_;
+    ReleaseSRWLockShared(&lock_);
+    return fmt;
+}
+
+uint64_t LatestFrameMailbox::FormatChanges() const {
+    return formatChanges_.load(std::memory_order_relaxed);
 }
 
 uint64_t LatestFrameMailbox::ReceivedFrames() const {

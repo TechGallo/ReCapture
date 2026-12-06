@@ -17,10 +17,16 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 constexpr UINT graphMessage = WM_APP + 1;
+constexpr UINT frameActivityMessage = WM_APP + 2;
+constexpr UINT formatChangedMessage = WM_APP + 3;
 constexpr UINT_PTR probeTimer = 1;
 constexpr UINT_PTR captureTimer = 2;
+constexpr UINT_PTR powerReleaseTimer = 3;
 constexpr UINT signalPollMs = 500;
 constexpr UINT retryMs = 3000;
+constexpr UINT powerReleaseDelayMs = 10000;
+constexpr uint64_t frameFreshnessWindowMs = 2500;
+constexpr ULONGLONG frameStallTimeoutMs = 2000;
 
 struct CaptureError {
     const wchar_t* operation;
@@ -66,6 +72,34 @@ ComPtr<IBaseFilter> FindSource(REFCLSID category, const wchar_t* name) {
         }
     }
     return {};
+}
+
+bool IsSourcePresent(REFCLSID category, const wchar_t* name) {
+    ComPtr<ICreateDevEnum> devices;
+    if (FAILED(CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&devices)))) {
+        return false;
+    }
+    ComPtr<IEnumMoniker> sources;
+    const HRESULT result = devices->CreateClassEnumerator(category, &sources, 0);
+    if (result != S_OK || !sources) {
+        return false;
+    }
+    ComPtr<IMoniker> source;
+    while (sources->Next(1, source.ReleaseAndGetAddressOf(), nullptr) == S_OK) {
+        ComPtr<IPropertyBag> properties;
+        if (FAILED(source->BindToStorage(nullptr, nullptr, IID_PPV_ARGS(&properties)))) {
+            continue;
+        }
+        VARIANT friendlyName;
+        VariantInit(&friendlyName);
+        const bool matches = SUCCEEDED(properties->Read(L"FriendlyName", &friendlyName, nullptr))
+            && friendlyName.vt == VT_BSTR && wcscmp(friendlyName.bstrVal, name) == 0;
+        VariantClear(&friendlyName);
+        if (matches) {
+            return true;
+        }
+    }
+    return false;
 }
 
 struct MediaType {
@@ -138,6 +172,84 @@ void Prefer1080p60(IPin* pin) {
     }
     std::puts("No se pudo seleccionar YUY2 1080p60. Se usara el modo predeterminado.");
 }
+
+struct PowerStateController {
+    DWORD ownerThreadId = GetCurrentThreadId();
+    bool assertionActive = false;
+    bool releaseTimerArmed = false;
+    uint64_t acquireCount = 0;
+    uint64_t releaseCount = 0;
+
+    ~PowerStateController() {
+        if (assertionActive && GetCurrentThreadId() == ownerThreadId) {
+            SetThreadExecutionState(ES_CONTINUOUS);
+            assertionActive = false;
+        }
+    }
+
+    void Acquire(HWND window, const wchar_t* reason) {
+        if (GetCurrentThreadId() != ownerThreadId) {
+            return;
+        }
+        if (releaseTimerArmed && window && IsWindow(window)) {
+            KillTimer(window, powerReleaseTimer);
+            releaseTimerArmed = false;
+        }
+        if (!assertionActive) {
+            const EXECUTION_STATE prev =
+                SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+            if (prev != 0) {
+                assertionActive = true;
+                ++acquireCount;
+                std::fwprintf(stderr, L"Energia: bloqueo de suspension activado (%ls)\n", reason);
+            }
+        }
+    }
+
+    void ReleaseImmediately(HWND window, const wchar_t* reason) {
+        if (GetCurrentThreadId() != ownerThreadId) {
+            return;
+        }
+        if (releaseTimerArmed && window && IsWindow(window)) {
+            KillTimer(window, powerReleaseTimer);
+            releaseTimerArmed = false;
+        }
+        if (assertionActive) {
+            SetThreadExecutionState(ES_CONTINUOUS);
+            assertionActive = false;
+            ++releaseCount;
+            std::fwprintf(stderr, L"Energia: bloqueo de suspension liberado (%ls)\n", reason);
+        }
+    }
+
+    void ScheduleRelease(HWND window, const wchar_t* reason) {
+        if (GetCurrentThreadId() != ownerThreadId || !assertionActive || releaseTimerArmed
+            || !window || !IsWindow(window)) {
+            return;
+        }
+        if (SetTimer(window, powerReleaseTimer, powerReleaseDelayMs, nullptr)) {
+            releaseTimerArmed = true;
+            std::fwprintf(stderr, L"Energia: liberacion programada en 10 s (%ls)\n", reason);
+        }
+    }
+
+    void OnReleaseTimerFired(HWND window, bool stillEligible) {
+        if (GetCurrentThreadId() != ownerThreadId) {
+            return;
+        }
+        if (window && IsWindow(window)) {
+            KillTimer(window, powerReleaseTimer);
+        }
+        releaseTimerArmed = false;
+        if (!stillEligible) {
+            ReleaseImmediately(window, L"10 s sin reproduccion activa");
+        }
+    }
+
+    void Shutdown(HWND window) {
+        ReleaseImmediately(window, L"cierre de la aplicacion");
+    }
+};
 
 struct Capture {
     ComPtr<IGraphBuilder> graph;
@@ -244,7 +356,10 @@ struct Capture {
         graph.Reset();
     }
 
-    bool ReportProbe(const LatestFrameMailbox& mailbox, const D3D11Renderer& renderer, uint64_t drawn) const {
+    bool ReportProbe(const LatestFrameMailbox& mailbox,
+                     const D3D11Renderer& renderer,
+                     const PowerStateController& power,
+                     uint64_t drawn) const {
         if (audioStats) {
             constexpr struct { DWORD id; const char* label; } counters[] = {
                 {AM_AUDREND_STAT_PARAM_BREAK_COUNT, "Interrupciones de audio"},
@@ -277,6 +392,15 @@ struct Capture {
                     stats.bufferCount,
                     stats.tearingActive ? 1 : 0,
                     stats.tearingSupported ? 1 : 0);
+        std::printf("Resolucion activa renderizador: %dx%d (cambios de formato=%llu, reasignaciones textura GPU=%llu).\n",
+                    stats.currentWidth,
+                    stats.currentHeight,
+                    static_cast<unsigned long long>(mailbox.FormatChanges()),
+                    static_cast<unsigned long long>(stats.textureReallocations));
+        std::printf("Estado de energia (SetThreadExecutionState): %s (activaciones=%llu, liberaciones=%llu).\n",
+                    power.assertionActive ? "activo" : "liberado",
+                    static_cast<unsigned long long>(power.acquireCount),
+                    static_cast<unsigned long long>(power.releaseCount));
         return drawn > 0;
     }
 };
@@ -300,6 +424,7 @@ ViewerState ErrorState(HRESULT error) {
     case HRESULT_FROM_WIN32(ERROR_NOT_FOUND):
     case HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED):
     case HRESULT_FROM_WIN32(ERROR_DEV_NOT_EXIST):
+    case HRESULT_FROM_WIN32(ERROR_NO_SUCH_DEVICE):
         return ViewerState::Missing;
     case HRESULT_FROM_WIN32(ERROR_BUSY):
     case HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE):
@@ -320,7 +445,11 @@ struct Probe {
     double worstRate = 0;
     bool hasRate = false;
 
-    void Tick(HWND window, Capture& capture, const LatestFrameMailbox& mailbox, const D3D11Renderer& renderer) {
+    void Tick(HWND window,
+              Capture& capture,
+              const LatestFrameMailbox& mailbox,
+              const D3D11Renderer& renderer,
+              const PowerStateController& power) {
         const auto now = GetTickCount64();
         const uint64_t drawn = renderer.PresentedFrames();
         if (hasPreviousDrawn && drawn >= previousDrawn && now > previousTick) {
@@ -340,7 +469,7 @@ struct Probe {
         if (hasRate) {
             std::printf("Peor intervalo de aproximadamente 1 s: %.1f fps.\n", worstRate);
         }
-        const bool rendered = capture.ReportProbe(mailbox, renderer, drawn);
+        const bool rendered = capture.ReportProbe(mailbox, renderer, power, drawn);
         std::fflush(stdout);
         KillTimer(window, probeTimer);
         durationMs = 0;
@@ -360,21 +489,57 @@ struct App {
     LatestFrameMailbox mailbox;
     D3D11Renderer renderer;
     Capture capture;
+    PowerStateController power;
     ViewerState state = ViewerState::Connecting;
     WINDOWPLACEMENT windowedPlacement{};
     Probe probe;
     bool previewVideo = true;
     bool connecting = false;
     bool isFullscreen = false;
+    bool windowMinimized = false;
+    bool windowHidden = false;
+    uint64_t lastObservedReceivedFrames = 0;
+    ULONGLONG lastFrameActivityTick = 0;
+
+    bool IsPowerEligible(HWND window) const {
+        const bool visible = IsWindow(window) && IsWindowVisible(window)
+            && !windowHidden && !windowMinimized && !IsIconic(window);
+        return visible && state == ViewerState::Playing
+            && renderer.HasRecentPresentedFrame(frameFreshnessWindowMs);
+    }
+
+    void EvaluatePowerState(HWND window, const wchar_t* context) {
+        const bool visible = IsWindow(window) && IsWindowVisible(window)
+            && !windowHidden && !windowMinimized && !IsIconic(window);
+        if (!visible) {
+            power.ReleaseImmediately(
+                window,
+                (windowMinimized || IsIconic(window)) ? L"ventana minimizada" : L"ventana oculta");
+            renderer.RearmFrameActivityNotification();
+            return;
+        }
+        if (state == ViewerState::Playing && renderer.HasRecentPresentedFrame(frameFreshnessWindowMs)) {
+            power.Acquire(window, context);
+            return;
+        }
+        renderer.RearmFrameActivityNotification();
+        if (power.assertionActive) {
+            const wchar_t* reason = (state == ViewerState::Playing)
+                ? L"sin fotogramas recientes"
+                : StatusText(state);
+            power.ScheduleRelease(window, reason);
+        }
+    }
 
     void SetState(HWND window, ViewerState next) {
         if (state == next) {
             return;
         }
         state = next;
+        renderer.SetStatusText(StatusText(next));
         renderer.SetActive(next == ViewerState::Playing);
-        InvalidateRect(window, nullptr, next != ViewerState::Playing ? TRUE : FALSE);
         std::fwprintf(stderr, L"%ls\n", next == ViewerState::Playing ? L"Señal activa" : StatusText(next));
+        EvaluatePowerState(window, next == ViewerState::Playing ? L"señal activa" : StatusText(next));
     }
 
     void Disconnect(HWND window, ViewerState reason) {
@@ -387,13 +552,35 @@ struct App {
     }
 
     void ReadSignal(HWND window) {
+        const ULONGLONG now = GetTickCount64();
+        const uint64_t currentReceived = mailbox.ReceivedFrames();
+        if (currentReceived != lastObservedReceivedFrames) {
+            lastObservedReceivedFrames = currentReceived;
+            lastFrameActivityTick = now;
+        }
+        const bool framesStalled = (now - lastFrameActivityTick) >= frameStallTimeoutMs;
+
         LONG locked = 0;
         const HRESULT result = capture.signalDecoder
             ? capture.signalDecoder->get_HorizontalLocked(&locked) : E_NOINTERFACE;
         if (result == S_OK) {
-            SetState(window, locked ? ViewerState::Playing : ViewerState::NoSignal);
+            if (!locked) {
+                SetState(window, ViewerState::NoSignal);
+            } else if (framesStalled) {
+                if (!IsSourcePresent(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S")) {
+                    Disconnect(window, ViewerState::Missing);
+                } else {
+                    SetState(window, ViewerState::NoSignal);
+                }
+            } else {
+                SetState(window, ViewerState::Playing);
+            }
         } else if (ErrorState(result) == ViewerState::Missing) {
             Disconnect(window, ViewerState::Missing);
+        } else if (!IsSourcePresent(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S")) {
+            Disconnect(window, ViewerState::Missing);
+        } else if (framesStalled) {
+            SetState(window, ViewerState::NoSignal);
         } else if (state != ViewerState::NoSignal || result == E_NOINTERFACE) {
             SetState(window, ViewerState::Playing);
         }
@@ -404,6 +591,8 @@ struct App {
         connecting = true;
         try {
             capture.Start(window, mailbox, renderer, previewVideo);
+            lastObservedReceivedFrames = mailbox.ReceivedFrames();
+            lastFrameActivityTick = GetTickCount64();
             ReadSignal(window);
         } catch (const CaptureError& error) {
             const auto reason = ErrorState(error.code);
@@ -485,31 +674,46 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         break;
     case WM_SIZE: {
         const bool minimized = (wParam == SIZE_MINIMIZED) || LOWORD(lParam) == 0 || HIWORD(lParam) == 0;
+        const bool wasMinimized = app->windowMinimized;
+        app->windowMinimized = minimized;
         app->renderer.SetWindowSize(LOWORD(lParam), HIWORD(lParam), minimized);
+        if (wasMinimized && !minimized) {
+            app->renderer.RearmFrameActivityNotification();
+        }
+        app->EvaluatePowerState(window, minimized ? L"ventana minimizada" : L"ventana restaurada");
+        return 0;
+    }
+    case WM_SHOWWINDOW: {
+        app->windowHidden = (wParam == FALSE);
+        if (!app->windowHidden) {
+            app->renderer.RearmFrameActivityNotification();
+        }
+        app->EvaluatePowerState(window, app->windowHidden ? L"ventana oculta" : L"ventana visible");
+        break;
+    }
+    case frameActivityMessage:
+        app->EvaluatePowerState(window, L"fotograma valido");
+        return 0;
+    case formatChangedMessage: {
+        const auto fmt = app->mailbox.CurrentFormat();
+        if (fmt.width > 0 && fmt.height > 0) {
+            const double fps = fmt.frameTime > 0 ? 10000000.0 / static_cast<double>(fmt.frameTime) : 0.0;
+            std::fwprintf(stderr,
+                          L"Formato HDMI activo: %dx%d (%.2f fps, aspecto %d:%d, cambios=%llu)\n",
+                          fmt.width,
+                          fmt.height,
+                          fps,
+                          fmt.aspectNum,
+                          fmt.aspectDen,
+                          static_cast<unsigned long long>(app->mailbox.FormatChanges()));
+        }
         return 0;
     }
     case WM_ERASEBKGND:
-        if (app->state == ViewerState::Playing) {
-            return 1;
-        }
-        break;
-    case WM_PAINT: {
-        if (app->state == ViewerState::Playing) {
-            ValidateRect(window, nullptr);
-            return 0;
-        }
-        PAINTSTRUCT paint{};
-        HDC dc = BeginPaint(window, &paint);
-        RECT area{};
-        GetClientRect(window, &area);
-        FillRect(dc, &area, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(245, 245, 245));
-        SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-        DrawTextW(dc, StatusText(app->state), -1, &area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        EndPaint(window, &paint);
+        return 1;
+    case WM_PAINT:
+        ValidateRect(window, nullptr);
         return 0;
-    }
     case graphMessage: {
         if (app->connecting) {
             return 0;
@@ -526,6 +730,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             } else if (code == EC_ERRORABORT || code == EC_ERROR_STILLPLAYING) {
                 failed = true;
                 failure = static_cast<HRESULT>(first);
+            } else if (code == EC_VIDEO_SIZE_CHANGED) {
+                std::fwprintf(stderr,
+                              L"Evento DirectShow EC_VIDEO_SIZE_CHANGED: %ux%u\n",
+                              static_cast<unsigned>(LOWORD(first)),
+                              static_cast<unsigned>(HIWORD(first)));
             }
             app->capture.events->FreeEventParams(code, first, second);
         }
@@ -535,14 +744,19 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         return 0;
     }
     case WM_DEVICECHANGE:
-        if (wParam == DBT_DEVNODES_CHANGED && !app->connecting && !app->capture.control
-            && (app->probe.durationMs == 0 || app->probe.keepWindow)) {
-            SetTimer(window, captureTimer, 250, nullptr);
+        if (wParam == DBT_DEVNODES_CHANGED && !app->connecting) {
+            if (app->capture.control) {
+                if (!IsSourcePresent(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S")) {
+                    app->Disconnect(window, ViewerState::Missing);
+                }
+            } else if (app->probe.durationMs == 0 || app->probe.keepWindow) {
+                SetTimer(window, captureTimer, 250, nullptr);
+            }
         }
         break;
     case WM_TIMER:
         if (wParam == probeTimer) {
-            app->probe.Tick(window, app->capture, app->mailbox, app->renderer);
+            app->probe.Tick(window, app->capture, app->mailbox, app->renderer, app->power);
             return 0;
         }
         if (wParam == captureTimer) {
@@ -551,15 +765,22 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             }
             if (app->capture.control) {
                 app->ReadSignal(window);
+                app->EvaluatePowerState(window, L"verificacion periodica");
             } else if (app->probe.durationMs == 0 || app->probe.keepWindow) {
                 app->Connect(window);
             }
             return 0;
         }
+        if (wParam == powerReleaseTimer) {
+            app->power.OnReleaseTimerFired(window, app->IsPowerEligible(window));
+            return 0;
+        }
         break;
     case WM_DESTROY:
+        KillTimer(window, powerReleaseTimer);
         KillTimer(window, captureTimer);
         KillTimer(window, probeTimer);
+        app->power.Shutdown(window);
         app->capture.Stop();
         app->renderer.Stop();
         PostQuitMessage(0);
@@ -598,6 +819,9 @@ int Run(UINT probeDuration, bool previewVideo, bool keepWindow, bool allowTearin
     if (!window) {
         return 1;
     }
+    app.mailbox.SetFormatNotification(window, formatChangedMessage);
+    app.renderer.SetFrameActivityNotification(frameActivityMessage);
+    app.renderer.SetStatusText(StatusText(app.state));
     if (!app.renderer.Start(window, &app.mailbox, allowTearing)) {
         DestroyWindow(window);
         return 1;
@@ -625,6 +849,7 @@ int Run(UINT probeDuration, bool previewVideo, bool keepWindow, bool allowTearin
     if (IsWindow(window)) {
         DestroyWindow(window);
     }
+    app.power.Shutdown(nullptr);
     return result < 0 ? 1 : static_cast<int>(message.wParam);
 }
 int RunFromArguments(int argc, wchar_t** argv) {

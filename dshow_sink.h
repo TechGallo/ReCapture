@@ -14,7 +14,20 @@ struct FrameSlot {
     int width = 0;
     int height = 0;
     int stride = 0;
+    int aspectNum = 0;
+    int aspectDen = 0;
+    int64_t frameTime = 0;
     int64_t receiveQpc = 0;
+    uint64_t formatGeneration = 0;
+};
+
+struct StreamFormat {
+    int width = 0;
+    int height = 0;
+    int aspectNum = 0;
+    int aspectDen = 0;
+    int64_t frameTime = 0;
+    uint64_t generation = 0;
 };
 
 class LatestFrameMailbox {
@@ -26,14 +39,26 @@ public:
     LatestFrameMailbox& operator=(const LatestFrameMailbox&) = delete;
 
     void SetWakeEvent(HANDLE eventHandle);
+    void SetFormatNotification(HWND hwnd, UINT message);
     void SetRenderingActive(bool active);
+    void ClearPending();
     void ResetMetrics();
 
-    void Publish(const uint8_t* src, size_t dataLen, int width, int height, int stride, int64_t receiveQpc);
+    void Publish(const uint8_t* src,
+                 size_t dataLen,
+                 int width,
+                 int height,
+                 int stride,
+                 int aspectNum,
+                 int aspectDen,
+                 int64_t frameTime,
+                 int64_t receiveQpc);
     const FrameSlot* AcquireLatest();
     void ReleaseLatest();
     bool HasPendingFrame() const;
 
+    StreamFormat CurrentFormat() const;
+    uint64_t FormatChanges() const;
     uint64_t ReceivedFrames() const;
     uint64_t DroppedFrames() const;
 
@@ -44,7 +69,11 @@ private:
     int pendingSlot_ = -1;
     int readSlot_ = -1;
     HANDLE wakeEvent_ = nullptr;
+    HWND formatNotifyHwnd_ = nullptr;
+    UINT formatNotifyMessage_ = 0;
     bool renderingActive_ = false;
+    StreamFormat currentFormat_{};
+    std::atomic<uint64_t> formatChanges_{0};
     std::atomic<uint64_t> receivedFrames_{0};
     std::atomic<uint64_t> droppedFrames_{0};
 };
