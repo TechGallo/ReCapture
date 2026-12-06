@@ -1,6 +1,8 @@
 #include "dshow_sink.h"
+#include "audio_ring_buffer.h"
 
 #include <dvdmedia.h>
+#include <mmreg.h>
 
 #include <cstring>
 #include <cwchar>
@@ -875,6 +877,626 @@ HRESULT STDMETHODCALLTYPE D3D11VideoSinkPin::QueryPinInfo(PIN_INFO* pInfo) {
     return S_OK;
 }
 
+constexpr GUID kKsSubTypePcm = {
+    0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}
+};
+constexpr GUID kKsSubTypeIeeeFloat = {
+    0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}
+};
+
+bool ParsePcmAudioFormat(const AM_MEDIA_TYPE& mt, AudioInputFormat& out) {
+    if (mt.majortype != MEDIATYPE_Audio || mt.formattype != FORMAT_WaveFormatEx
+        || !mt.pbFormat || mt.cbFormat < sizeof(PCMWAVEFORMAT)) {
+        return false;
+    }
+    if (!IsEqualGUID(mt.subtype, kKsSubTypePcm) && !IsEqualGUID(mt.subtype, kKsSubTypeIeeeFloat)) {
+        return false;
+    }
+
+    const auto& pcm = *reinterpret_cast<const PCMWAVEFORMAT*>(mt.pbFormat);
+    const WORD tag = pcm.wf.wFormatTag;
+    const WORD channels = pcm.wf.nChannels;
+    const DWORD sampleRate = pcm.wf.nSamplesPerSec;
+    const WORD blockAlign = pcm.wf.nBlockAlign;
+    const WORD bitsPerSample = pcm.wBitsPerSample;
+
+    bool isFloat = false;
+    if (tag == WAVE_FORMAT_PCM) {
+        if (bitsPerSample != 16 && bitsPerSample != 24 && bitsPerSample != 32) {
+            return false;
+        }
+        isFloat = false;
+    } else if (tag == WAVE_FORMAT_IEEE_FLOAT) {
+        if (bitsPerSample != 32) {
+            return false;
+        }
+        isFloat = true;
+    } else if (tag == WAVE_FORMAT_EXTENSIBLE) {
+        if (mt.cbFormat < sizeof(WAVEFORMATEXTENSIBLE)) {
+            return false;
+        }
+        const auto& wfe = *reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mt.pbFormat);
+        if (wfe.Format.cbSize < 22) {
+            return false;
+        }
+        if (IsEqualGUID(wfe.SubFormat, kKsSubTypePcm)) {
+            if (bitsPerSample != 16 && bitsPerSample != 24 && bitsPerSample != 32) {
+                return false;
+            }
+            isFloat = false;
+        } else if (IsEqualGUID(wfe.SubFormat, kKsSubTypeIeeeFloat)) {
+            if (bitsPerSample != 32) {
+                return false;
+            }
+            isFloat = true;
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    if (channels == 0 || channels > 8 || sampleRate < 8000 || sampleRate > 192000) {
+        return false;
+    }
+    if (blockAlign != channels * (bitsPerSample / 8)) {
+        return false;
+    }
+
+    out.sampleRate = sampleRate;
+    out.channels = channels;
+    out.bitsPerSample = bitsPerSample;
+    out.isFloat = isFloat;
+    return true;
+}
+
+class PcmAudioSinkFilter;
+
+class PcmAudioSinkPin final : public IPin, public IMemInputPin, public IPinConnection {
+public:
+    PcmAudioSinkPin(PcmAudioSinkFilter* filter, AudioRingBuffer* ringBuffer)
+        : filter_(filter), ringBuffer_(ringBuffer) {}
+
+    ~PcmAudioSinkPin() {
+        FreeMediaTypeFields(connectedMediaType_);
+    }
+
+    void SetActive(bool active) {
+        active_.store(active, std::memory_order_release);
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override;
+    ULONG STDMETHODCALLTYPE AddRef() override;
+    ULONG STDMETHODCALLTYPE Release() override;
+
+    // IPin
+    HRESULT STDMETHODCALLTYPE Connect(IPin*, const AM_MEDIA_TYPE*) override {
+        return E_UNEXPECTED;
+    }
+
+    HRESULT STDMETHODCALLTYPE ReceiveConnection(IPin* pConnector, const AM_MEDIA_TYPE* pmt) override {
+        if (!pConnector || !pmt) {
+            return E_POINTER;
+        }
+        AudioInputFormat parsed{};
+        if (!ParsePcmAudioFormat(*pmt, parsed)) {
+            return VFW_E_TYPE_NOT_ACCEPTED;
+        }
+
+        AM_MEDIA_TYPE copy{};
+        const HRESULT hr = CopyMediaTypeFields(copy, *pmt);
+        if (FAILED(hr)) {
+            return hr;
+        }
+
+        Microsoft::WRL::ComPtr<IPin> existingPin;
+        AcquireSRWLockShared(&pinLock_);
+        existingPin = connectedPin_;
+        ReleaseSRWLockShared(&pinLock_);
+
+        if (existingPin && !AreSameComObject(existingPin.Get(), pConnector)) {
+            FreeMediaTypeFields(copy);
+            return VFW_E_ALREADY_CONNECTED;
+        }
+
+        AM_MEDIA_TYPE oldMt{};
+        Microsoft::WRL::ComPtr<IPin> oldPin;
+        AcquireSRWLockExclusive(&pinLock_);
+        if (connectedPin_ && connectedPin_.Get() != existingPin.Get() && connectedPin_.Get() != pConnector) {
+            ReleaseSRWLockExclusive(&pinLock_);
+            FreeMediaTypeFields(copy);
+            return VFW_E_ALREADY_CONNECTED;
+        }
+        oldMt = connectedMediaType_;
+        connectedMediaType_ = copy;
+        oldPin = std::move(connectedPin_);
+        connectedPin_ = pConnector;
+        format_ = parsed;
+        ReleaseSRWLockExclusive(&pinLock_);
+
+        if (ringBuffer_) {
+            ringBuffer_->SetInputFormat(parsed.sampleRate, parsed.channels, parsed.bitsPerSample, parsed.isFloat);
+        }
+
+        FreeMediaTypeFields(oldMt);
+        oldPin.Reset();
+        existingPin.Reset();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Disconnect() override {
+        Microsoft::WRL::ComPtr<IPin> oldPin;
+        Microsoft::WRL::ComPtr<IMemAllocator> oldAllocator;
+        AM_MEDIA_TYPE oldMt{};
+
+        AcquireSRWLockExclusive(&pinLock_);
+        if (!connectedPin_) {
+            ReleaseSRWLockExclusive(&pinLock_);
+            return S_FALSE;
+        }
+        oldPin = std::move(connectedPin_);
+        oldAllocator = std::move(allocator_);
+        oldMt = connectedMediaType_;
+        std::memset(&connectedMediaType_, 0, sizeof(connectedMediaType_));
+        format_ = {};
+        ReleaseSRWLockExclusive(&pinLock_);
+
+        FreeMediaTypeFields(oldMt);
+        oldAllocator.Reset();
+        oldPin.Reset();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE ConnectedTo(IPin** pPin) override {
+        if (!pPin) {
+            return E_POINTER;
+        }
+        Microsoft::WRL::ComPtr<IPin> pin;
+        AcquireSRWLockShared(&pinLock_);
+        pin = connectedPin_;
+        ReleaseSRWLockShared(&pinLock_);
+        if (!pin) {
+            *pPin = nullptr;
+            return VFW_E_NOT_CONNECTED;
+        }
+        *pPin = pin.Detach();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE ConnectionMediaType(AM_MEDIA_TYPE* pmt) override {
+        if (!pmt) {
+            return E_POINTER;
+        }
+        AcquireSRWLockShared(&pinLock_);
+        if (!connectedPin_) {
+            ReleaseSRWLockShared(&pinLock_);
+            std::memset(pmt, 0, sizeof(*pmt));
+            return VFW_E_NOT_CONNECTED;
+        }
+        const HRESULT hr = CopyMediaTypeFields(*pmt, connectedMediaType_);
+        ReleaseSRWLockShared(&pinLock_);
+        return hr;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryPinInfo(PIN_INFO* pInfo) override;
+
+    HRESULT STDMETHODCALLTYPE QueryDirection(PIN_DIRECTION* pPinDir) override {
+        if (!pPinDir) {
+            return E_POINTER;
+        }
+        *pPinDir = PINDIR_INPUT;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryId(LPWSTR* Id) override {
+        if (!Id) {
+            return E_POINTER;
+        }
+        constexpr wchar_t kPinId[] = L"In";
+        *Id = static_cast<LPWSTR>(CoTaskMemAlloc(sizeof(kPinId)));
+        if (!*Id) {
+            return E_OUTOFMEMORY;
+        }
+        std::memcpy(*Id, kPinId, sizeof(kPinId));
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryAccept(const AM_MEDIA_TYPE* pmt) override {
+        if (!pmt) {
+            return E_POINTER;
+        }
+        AudioInputFormat parsed{};
+        return ParsePcmAudioFormat(*pmt, parsed) ? S_OK : S_FALSE;
+    }
+
+    HRESULT STDMETHODCALLTYPE EnumMediaTypes(IEnumMediaTypes** ppEnum) override {
+        if (!ppEnum) {
+            return E_POINTER;
+        }
+        *ppEnum = new (std::nothrow) EmptyMediaTypeEnum();
+        return *ppEnum ? S_OK : E_OUTOFMEMORY;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInternalConnections(IPin**, ULONG*) override {
+        return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE EndOfStream() override {
+        AcquireSRWLockExclusive(&pinLock_);
+        HANDLE ev = eosEvent_;
+        eosEvent_ = nullptr;
+        ReleaseSRWLockExclusive(&pinLock_);
+        if (ev) {
+            SetEvent(ev);
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE BeginFlush() override {
+        flushing_.store(true, std::memory_order_release);
+        if (ringBuffer_) {
+            ringBuffer_->Reset(false);
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE EndFlush() override {
+        flushing_.store(false, std::memory_order_release);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE NewSegment(REFERENCE_TIME, REFERENCE_TIME, double) override {
+        return S_OK;
+    }
+
+    // IPinConnection
+    HRESULT STDMETHODCALLTYPE DynamicQueryAccept(const AM_MEDIA_TYPE* pmt) override {
+        if (!pmt) {
+            return E_POINTER;
+        }
+        AudioInputFormat parsed{};
+        return ParsePcmAudioFormat(*pmt, parsed) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+    }
+
+    HRESULT STDMETHODCALLTYPE NotifyEndOfStream(HANDLE hNotifyEvent) override {
+        AcquireSRWLockExclusive(&pinLock_);
+        eosEvent_ = hNotifyEvent;
+        ReleaseSRWLockExclusive(&pinLock_);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE IsEndPin() override {
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DynamicDisconnect() override {
+        return Disconnect();
+    }
+
+    // IMemInputPin
+    HRESULT STDMETHODCALLTYPE GetAllocator(IMemAllocator** ppAllocator) override {
+        if (ppAllocator) {
+            *ppAllocator = nullptr;
+        }
+        return VFW_E_NO_ALLOCATOR;
+    }
+
+    HRESULT STDMETHODCALLTYPE NotifyAllocator(IMemAllocator* pAllocator, BOOL) override {
+        Microsoft::WRL::ComPtr<IMemAllocator> oldAllocator;
+        AcquireSRWLockExclusive(&pinLock_);
+        oldAllocator = std::move(allocator_);
+        allocator_ = pAllocator;
+        ReleaseSRWLockExclusive(&pinLock_);
+        oldAllocator.Reset();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetAllocatorRequirements(ALLOCATOR_PROPERTIES*) override {
+        return E_NOTIMPL;
+    }
+
+    HRESULT STDMETHODCALLTYPE Receive(IMediaSample* pSample) override {
+        if (!pSample) {
+            return E_POINTER;
+        }
+        if (flushing_.load(std::memory_order_acquire) || !active_.load(std::memory_order_acquire)) {
+            return S_FALSE;
+        }
+
+        AM_MEDIA_TYPE* dynamicMt = nullptr;
+        if (pSample->GetMediaType(&dynamicMt) == S_OK && dynamicMt != nullptr) {
+            AudioInputFormat parsed{};
+            const bool valid = ParsePcmAudioFormat(*dynamicMt, parsed);
+            AM_MEDIA_TYPE copy{};
+            HRESULT copyHr = S_OK;
+            if (valid) {
+                copyHr = CopyMediaTypeFields(copy, *dynamicMt);
+            }
+            FreeMediaTypeFields(*dynamicMt);
+            CoTaskMemFree(dynamicMt);
+
+            if (!valid) {
+                return VFW_E_TYPE_NOT_ACCEPTED;
+            }
+            if (FAILED(copyHr)) {
+                return copyHr;
+            }
+
+            AM_MEDIA_TYPE oldMt{};
+            AcquireSRWLockExclusive(&pinLock_);
+            oldMt = connectedMediaType_;
+            connectedMediaType_ = copy;
+            format_ = parsed;
+            ReleaseSRWLockExclusive(&pinLock_);
+            FreeMediaTypeFields(oldMt);
+
+            if (ringBuffer_) {
+                ringBuffer_->SetInputFormat(parsed.sampleRate, parsed.channels, parsed.bitsPerSample, parsed.isFloat);
+            }
+        }
+
+        AudioInputFormat fmt{};
+        AcquireSRWLockShared(&pinLock_);
+        fmt = format_;
+        ReleaseSRWLockShared(&pinLock_);
+
+        BYTE* bytes = nullptr;
+        const HRESULT hr = pSample->GetPointer(&bytes);
+        if (FAILED(hr) || !bytes) {
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+
+        const long actualLen = pSample->GetActualDataLength();
+        if (actualLen <= 0) {
+            return S_OK;
+        }
+
+        if (ringBuffer_) {
+            const bool isDiscontinuity = (pSample->IsDiscontinuity() == S_OK);
+            ringBuffer_->PushPcm(bytes, static_cast<size_t>(actualLen), fmt, isDiscontinuity);
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE ReceiveMultiple(IMediaSample** pSamples, long nSamples, long* nSamplesProcessed) override {
+        if (nSamplesProcessed) {
+            *nSamplesProcessed = 0;
+        }
+        if (!pSamples) {
+            return E_POINTER;
+        }
+        long processed = 0;
+        for (long i = 0; i < nSamples; ++i) {
+            const HRESULT hr = Receive(pSamples[i]);
+            if (FAILED(hr)) {
+                if (nSamplesProcessed) {
+                    *nSamplesProcessed = processed;
+                }
+                return hr;
+            }
+            ++processed;
+            if (hr == S_FALSE) {
+                break;
+            }
+        }
+        if (nSamplesProcessed) {
+            *nSamplesProcessed = processed;
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE ReceiveCanBlock() override {
+        return S_FALSE;
+    }
+
+private:
+    PcmAudioSinkFilter* filter_ = nullptr;
+    AudioRingBuffer* ringBuffer_ = nullptr;
+    mutable SRWLOCK pinLock_ = SRWLOCK_INIT;
+    Microsoft::WRL::ComPtr<IPin> connectedPin_;
+    Microsoft::WRL::ComPtr<IMemAllocator> allocator_;
+    AM_MEDIA_TYPE connectedMediaType_{};
+    AudioInputFormat format_{};
+    HANDLE eosEvent_ = nullptr;
+    std::atomic<bool> active_{false};
+    std::atomic<bool> flushing_{false};
+};
+
+// {4A2D8E6B-5D39-4A6A-B2A7-9C3E1F4D8B20}
+constexpr GUID CLSID_ReCapturePcmAudioSink = {
+    0x4a2d8e6b, 0x5d39, 0x4a6a, {0xb2, 0xa7, 0x9c, 0x3e, 0x1f, 0x4d, 0x8b, 0x20}
+};
+
+class PcmAudioSinkFilter final : public IBaseFilter {
+public:
+    explicit PcmAudioSinkFilter(AudioRingBuffer* ringBuffer)
+        : pin_(this, ringBuffer) {}
+
+    ~PcmAudioSinkFilter() = default;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+        if (!ppvObject) {
+            return E_POINTER;
+        }
+        if (IsEqualGUID(riid, IID_IUnknown) || IsEqualGUID(riid, IID_IPersist)
+            || IsEqualGUID(riid, IID_IMediaFilter) || IsEqualGUID(riid, IID_IBaseFilter)) {
+            *ppvObject = static_cast<IBaseFilter*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return refCount_.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG next = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (next == 0) {
+            delete this;
+        }
+        return next;
+    }
+
+    // IPersist
+    HRESULT STDMETHODCALLTYPE GetClassID(CLSID* pClassID) override {
+        if (!pClassID) {
+            return E_POINTER;
+        }
+        *pClassID = CLSID_ReCapturePcmAudioSink;
+        return S_OK;
+    }
+
+    // IMediaFilter
+    HRESULT STDMETHODCALLTYPE Stop() override {
+        state_ = State_Stopped;
+        pin_.SetActive(false);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Pause() override {
+        state_ = State_Paused;
+        pin_.SetActive(true);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Run(REFERENCE_TIME) override {
+        state_ = State_Running;
+        pin_.SetActive(true);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetState(DWORD, FILTER_STATE* State) override {
+        if (!State) {
+            return E_POINTER;
+        }
+        *State = state_;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE SetSyncSource(IReferenceClock* pClock) override {
+        clock_ = pClock;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetSyncSource(IReferenceClock** pClock) override {
+        if (!pClock) {
+            return E_POINTER;
+        }
+        *pClock = clock_.Get();
+        if (*pClock) {
+            (*pClock)->AddRef();
+        }
+        return S_OK;
+    }
+
+    // IBaseFilter
+    HRESULT STDMETHODCALLTYPE EnumPins(IEnumPins** ppEnum) override {
+        if (!ppEnum) {
+            return E_POINTER;
+        }
+        *ppEnum = new (std::nothrow) SinglePinEnum(&pin_);
+        return *ppEnum ? S_OK : E_OUTOFMEMORY;
+    }
+
+    HRESULT STDMETHODCALLTYPE FindPin(LPCWSTR Id, IPin** ppPin) override {
+        if (!ppPin) {
+            return E_POINTER;
+        }
+        if (Id && wcscmp(Id, L"In") == 0) {
+            *ppPin = static_cast<IPin*>(&pin_);
+            (*ppPin)->AddRef();
+            return S_OK;
+        }
+        *ppPin = nullptr;
+        return VFW_E_NOT_FOUND;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryFilterInfo(FILTER_INFO* pInfo) override {
+        if (!pInfo) {
+            return E_POINTER;
+        }
+        std::wcsncpy(pInfo->achName, name_, MAX_FILTER_NAME - 1);
+        pInfo->achName[MAX_FILTER_NAME - 1] = L'\0';
+        pInfo->pGraph = graph_;
+        if (pInfo->pGraph) {
+            pInfo->pGraph->AddRef();
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE JoinFilterGraph(IFilterGraph* pGraph, LPCWSTR pName) override {
+        graph_ = pGraph;
+        if (pName) {
+            std::wcsncpy(name_, pName, MAX_FILTER_NAME - 1);
+            name_[MAX_FILTER_NAME - 1] = L'\0';
+        } else {
+            name_[0] = L'\0';
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryVendorInfo(LPWSTR* pVendorInfo) override {
+        if (pVendorInfo) {
+            *pVendorInfo = nullptr;
+        }
+        return E_NOTIMPL;
+    }
+
+private:
+    std::atomic<ULONG> refCount_{1};
+    FILTER_STATE state_ = State_Stopped;
+    IFilterGraph* graph_ = nullptr;  // Non-owning pointer per DirectShow COM rules
+    Microsoft::WRL::ComPtr<IReferenceClock> clock_;
+    wchar_t name_[MAX_FILTER_NAME]{};
+    PcmAudioSinkPin pin_;
+};
+
+HRESULT STDMETHODCALLTYPE PcmAudioSinkPin::QueryInterface(REFIID riid, void** ppvObject) {
+    if (!ppvObject) {
+        return E_POINTER;
+    }
+    if (IsEqualGUID(riid, IID_IUnknown) || IsEqualGUID(riid, IID_IPin)) {
+        *ppvObject = static_cast<IPin*>(this);
+        AddRef();
+        return S_OK;
+    }
+    if (IsEqualGUID(riid, IID_IMemInputPin)) {
+        *ppvObject = static_cast<IMemInputPin*>(this);
+        AddRef();
+        return S_OK;
+    }
+    if (IsEqualGUID(riid, IID_IPinConnection)) {
+        *ppvObject = static_cast<IPinConnection*>(this);
+        AddRef();
+        return S_OK;
+    }
+    *ppvObject = nullptr;
+    return E_NOINTERFACE;
+}
+
+ULONG STDMETHODCALLTYPE PcmAudioSinkPin::AddRef() {
+    return filter_->AddRef();
+}
+
+ULONG STDMETHODCALLTYPE PcmAudioSinkPin::Release() {
+    return filter_->Release();
+}
+
+HRESULT STDMETHODCALLTYPE PcmAudioSinkPin::QueryPinInfo(PIN_INFO* pInfo) {
+    if (!pInfo) {
+        return E_POINTER;
+    }
+    pInfo->pFilter = filter_;
+    pInfo->pFilter->AddRef();
+    pInfo->dir = PINDIR_INPUT;
+    std::wcsncpy(pInfo->achName, L"In", MAX_PIN_NAME - 1);
+    pInfo->achName[MAX_PIN_NAME - 1] = L'\0';
+    return S_OK;
+}
+
 }  // namespace
 
 void LatestFrameMailbox::SetWakeEvent(HANDLE eventHandle) {
@@ -1073,5 +1695,11 @@ uint64_t LatestFrameMailbox::DroppedFrames() const {
 Microsoft::WRL::ComPtr<IBaseFilter> CreateD3D11VideoSinkFilter(LatestFrameMailbox* mailbox) {
     Microsoft::WRL::ComPtr<IBaseFilter> filter;
     filter.Attach(new (std::nothrow) D3D11VideoSinkFilter(mailbox));
+    return filter;
+}
+
+Microsoft::WRL::ComPtr<IBaseFilter> CreatePcmAudioSinkFilter(AudioRingBuffer* ringBuffer) {
+    Microsoft::WRL::ComPtr<IBaseFilter> filter;
+    filter.Attach(new (std::nothrow) PcmAudioSinkFilter(ringBuffer));
     return filter;
 }

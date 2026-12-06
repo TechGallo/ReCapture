@@ -32,6 +32,7 @@ struct ViewerPreferences {
     float volume = 1.0f;
     bool muted = false;
     std::wstring audioOutputDeviceId;
+    bool audioExclusiveMode = false;
     uint32_t clickThroughOpacityPercent = kDefaultClickThroughOpacityPercent;
     bool hasStandardWindowRect = false;
     RECT standardWindowRect{};

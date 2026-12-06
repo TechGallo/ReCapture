@@ -21,6 +21,7 @@
 #include "overlay_layout.h"
 #include "resource.h"
 #include "viewer_prefs.h"
+#include "wasapi_audio.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -29,6 +30,7 @@ constexpr UINT graphMessage = WM_APP + 1;
 constexpr UINT frameActivityMessage = WM_APP + 2;
 constexpr UINT formatChangedMessage = WM_APP + 3;
 constexpr UINT trayIconMessage = WM_APP + 4;
+constexpr UINT audioStateChangedMessage = WM_APP + 5;
 
 constexpr UINT_PTR probeTimer = 1;
 constexpr UINT_PTR captureTimer = 2;
@@ -63,6 +65,7 @@ enum ContextMenuId : UINT {
     kMenuAllowTearing = 1006,
     kMenuInfo = 1007,
     kMenuMute = 1008,
+    kMenuAudioExclusive = 1009,
     kMenuAspectBase = 1100,   // + AspectRatioMode
     kMenuOpacityBase = 1200,  // + 40, 55, 70, 85, 100
     kMenuAudioDeviceBase = 1300,
@@ -213,50 +216,6 @@ void Prefer1080p60(IPin* pin) {
     std::puts("No se pudo seleccionar YUY2 1080p60. Se usara el modo predeterminado.");
 }
 
-class DirectShowBasicAudioController final : public IAudioOutputController {
-public:
-    void Attach(IBaseFilter* audioRenderer) {
-        basicAudio_.Reset();
-        if (audioRenderer) {
-            audioRenderer->QueryInterface(IID_IBasicAudio, reinterpret_cast<void**>(basicAudio_.GetAddressOf()));
-        }
-        Apply();
-    }
-
-    void Detach() {
-        basicAudio_.Reset();
-    }
-
-    std::vector<AudioOutputDeviceInfo> ListOutputDevices() const override {
-        return {AudioOutputDeviceInfo{L"", L"Predeterminado del sistema", true}};
-    }
-
-    std::wstring SelectedDeviceId() const override { return L""; }
-
-    std::wstring ActiveDeviceName() const override { return L"Sistema"; }
-
-    bool IsSelectionSupported() const override { return false; }
-
-    bool SelectDevice(const std::wstring&) override { return false; }
-
-    void SetVolumeAndMute(float normalizedVolume, bool muted) override {
-        volume_ = std::clamp(normalizedVolume, 0.0f, 1.0f);
-        muted_ = muted;
-        Apply();
-    }
-
-private:
-    void Apply() {
-        if (basicAudio_) {
-            basicAudio_->put_Volume(NormalizedVolumeToDirectShowDb(volume_, muted_));
-        }
-    }
-
-    ComPtr<IBasicAudio> basicAudio_;
-    float volume_ = 1.0f;
-    bool muted_ = false;
-};
-
 struct PowerStateController {
     DWORD ownerThreadId = GetCurrentThreadId();
     bool assertionActive = false;
@@ -340,13 +299,13 @@ struct Capture {
     ComPtr<IMediaControl> control;
     ComPtr<IMediaEventEx> events;
     ComPtr<IBaseFilter> videoSink;
-    ComPtr<IAMAudioRendererStats> audioStats;
+    ComPtr<IBaseFilter> audioSink;
     ComPtr<IAMAnalogVideoDecoder> signalDecoder;
 
     void Start(HWND window,
                LatestFrameMailbox& mailbox,
                D3D11Renderer& renderer,
-               DirectShowBasicAudioController& audioController,
+               WasapiAudioEngine& audioController,
                bool previewVideo) {
         auto video = FindSource(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S");
         if (!video) {
@@ -385,15 +344,16 @@ struct Capture {
             std::puts("Video: salida de captura directa.");
         }
 
-        auto speakers = Create<IBaseFilter>(CLSID_DSoundRender, L"Abrir salida de audio predeterminada");
-        Check(graph->AddFilter(speakers.Get(), L"Salida de audio"), L"Añadir salida de audio");
-        speakers->QueryInterface(IID_IAMAudioRendererStats, reinterpret_cast<void**>(audioStats.GetAddressOf()));
-        audioController.Attach(speakers.Get());
+        audioSink = CreatePcmAudioSinkFilter(audioController.RingBuffer());
+        if (!audioSink) {
+            Check(E_OUTOFMEMORY, L"Crear sumidero PCM de audio");
+        }
+        Check(graph->AddFilter(audioSink.Get(), L"WASAPI PCM Audio Sink"), L"Añadir sumidero de audio");
         ComPtr<IPin> audioPin;
         Check(builder->FindPin(audio.Get(), PINDIR_OUTPUT, nullptr, &MEDIATYPE_Audio, TRUE, 0, &audioPin),
               L"Encontrar salida de audio");
-        Check(builder->RenderStream(nullptr, nullptr, audioPin.Get(), nullptr, speakers.Get()),
-              L"Conectar audio a la salida de Windows");
+        Check(builder->RenderStream(nullptr, nullptr, audioPin.Get(), nullptr, audioSink.Get()),
+              L"Conectar audio al sumidero WASAPI");
 
         MediaType connectedVideo;
         ComPtr<IPin> rendererInput;
@@ -414,7 +374,7 @@ struct Capture {
         }
 
         // The HD60 S sends fixed 10 ms PCM blocks with jitter in their timestamps.
-        // Play the live samples as they arrive to avoid DirectSound's rate correction.
+        // Deliver live PCM samples as they arrive to our non-blocking ring buffer + WASAPI clock.
         ComPtr<IMediaFilter> graphFilter;
         Check(graph.As(&graphFilter), L"Consultar reloj del grafo");
         Check(graphFilter->SetSyncSource(nullptr), L"Desactivar el reloj de presentación");
@@ -426,19 +386,20 @@ struct Capture {
               L"Activar eventos de captura");
         mailbox.ResetMetrics();
         renderer.ResetMetrics();
+        audioController.ResetTelemetry();
         Check(control->Run(), L"Iniciar reproducción");
         std::puts("Reproduccion iniciada.");
     }
 
-    void Stop(DirectShowBasicAudioController& audioController) {
-        audioController.Detach();
+    void Stop(WasapiAudioEngine& audioController) {
+        audioController.SetPlaybackActive(false);
         if (events) {
             events->SetNotifyWindow(0, 0, 0);
         }
         if (control) {
             control->Stop();
         }
-        audioStats.Reset();
+        audioSink.Reset();
         signalDecoder.Reset();
         videoSink.Reset();
         events.Reset();
@@ -448,25 +409,37 @@ struct Capture {
 
     bool ReportProbe(const LatestFrameMailbox& mailbox,
                      const D3D11Renderer& renderer,
+                     const WasapiAudioEngine& audioController,
                      const PowerStateController& power,
                      uint64_t drawn) const {
-        if (audioStats) {
-            constexpr struct { DWORD id; const char* label; } counters[] = {
-                {AM_AUDREND_STAT_PARAM_BREAK_COUNT, "Interrupciones de audio"},
-                {AM_AUDREND_STAT_PARAM_SILENCE_DUR, "Silencio insertado (ms)"},
-                {AM_AUDREND_STAT_PARAM_DISCONTINUITIES, "Discontinuidades de audio"},
-                {AM_AUDREND_STAT_PARAM_LAST_BUFFER_DUR, "Duracion del ultimo bloque de audio (ms)"},
-                {AM_AUDREND_STAT_PARAM_SLAVE_MODE, "Modo de ajuste del reloj"},
-                {AM_AUDREND_STAT_PARAM_SLAVE_RATE, "Frecuencia del ajuste (Hz)"},
-                {AM_AUDREND_STAT_PARAM_BUFFERFULLNESS, "Ocupacion del bufer (%)"},
-            };
-            for (const auto& counter : counters) {
-                DWORD value = 0;
-                DWORD unused = 0;
-                if (audioStats->GetStatParam(counter.id, &value, &unused) == S_OK) {
-                    std::printf("%s: %lu.\n", counter.label, value);
-                }
-            }
+        const auto audio = audioController.GetTelemetry();
+        const auto audioStatus = audioController.GetStatus();
+        std::printf("Interrupciones de audio: %llu.\n", static_cast<unsigned long long>(audio.underrunBreaks));
+        std::printf("Silencio insertado (ms): %llu.\n", static_cast<unsigned long long>(audio.silenceInsertedMs));
+        std::printf("Discontinuidades de audio: %llu.\n", static_cast<unsigned long long>(audio.inputDiscontinuities));
+        std::printf("Duracion del ultimo bloque de audio (ms): %u.\n", audio.lastBlockDurationMs);
+        std::printf("Modo de ajuste del reloj: %u.\n", audio.clockAdjustMode);
+        std::printf("Frecuencia del ajuste (Hz): %u.\n", audio.effectiveRateHz);
+        std::printf("Ocupacion del bufer (%%): %u.\n", audio.bufferFullnessPercent);
+        if (audioStatus.initialized) {
+            const double periodMs = audioStatus.sampleRate > 0
+                ? (1000.0 * static_cast<double>(audioStatus.enginePeriodFrames)
+                   / static_cast<double>(audioStatus.sampleRate))
+                : 0.0;
+            const char* modeStr = audioStatus.exclusiveActive
+                ? "Exclusivo"
+                : (audioStatus.usingLowLatencyShared ? "IAudioClient3" : "Compartido");
+            const char* queueStr = audioStatus.usingRtwq ? "Real-Time Work Queue" : "MMCSS Pro Audio";
+            std::printf("Motor de audio WASAPI: %ls (%s, periodo %u muestras / %.2f ms, bufer %u muestras, %u Hz %u ch %u bits, cola %s).\n",
+                        audioStatus.deviceName.c_str(),
+                        modeStr,
+                        audioStatus.enginePeriodFrames,
+                        periodMs,
+                        audioStatus.bufferFrames,
+                        audioStatus.sampleRate,
+                        audioStatus.channels,
+                        audioStatus.validBitsPerSample,
+                        queueStr);
         }
         const auto stats = renderer.GetStats();
         const uint64_t received = mailbox.ReceivedFrames();
@@ -548,7 +521,7 @@ struct Probe {
 
     void Tick(HWND window,
               Capture& capture,
-              DirectShowBasicAudioController& audioController,
+              WasapiAudioEngine& audioController,
               const LatestFrameMailbox& mailbox,
               const D3D11Renderer& renderer,
               const PowerStateController& power) {
@@ -571,7 +544,7 @@ struct Probe {
         if (hasRate) {
             std::printf("Peor intervalo de aproximadamente 1 s: %.1f fps.\n", worstRate);
         }
-        const bool rendered = capture.ReportProbe(mailbox, renderer, power, drawn);
+        const bool rendered = capture.ReportProbe(mailbox, renderer, audioController, power, drawn);
         std::fflush(stdout);
         KillTimer(window, probeTimer);
         durationMs = 0;
@@ -590,7 +563,7 @@ struct Probe {
 struct App {
     LatestFrameMailbox mailbox;
     D3D11Renderer renderer;
-    DirectShowBasicAudioController audioController;
+    WasapiAudioEngine audioController;
     Capture capture;
     PowerStateController power;
     ViewerPreferences prefs{};
@@ -810,6 +783,7 @@ struct App {
         state = next;
         renderer.SetStatusText(StatusText(next));
         renderer.SetActive(next == ViewerState::Playing);
+        audioController.SetPlaybackActive(next == ViewerState::Playing);
         std::fwprintf(stderr, L"%ls\n", next == ViewerState::Playing ? L"Señal activa" : StatusText(next));
         EvaluatePowerState(window, next == ViewerState::Playing ? L"señal activa" : StatusText(next));
         if (prefs.hudVisible) {
@@ -1141,16 +1115,28 @@ struct App {
     void ShowInfoDialog(HWND window) {
         const auto stats = renderer.GetStats();
         const auto fmt = mailbox.CurrentFormat();
+        const auto audioStatus = audioController.GetStatus();
         const double fps = fmt.frameTime > 0 ? 10000000.0 / static_cast<double>(fmt.frameTime) : 0.0;
         const int scalePct = MulDiv(100, static_cast<int>(currentDpi), 96);
+        const double audioPeriodMs = (audioStatus.initialized && audioStatus.sampleRate > 0)
+            ? (1000.0 * static_cast<double>(audioStatus.enginePeriodFrames)
+               / static_cast<double>(audioStatus.sampleRate))
+            : 0.0;
+        const wchar_t* audioModeLabel = audioStatus.exclusiveActive
+            ? L"Exclusivo WASAPI"
+            : (audioStatus.usingLowLatencyShared ? L"IAudioClient3 baja latencia" : L"Compartido WASAPI");
+        const wchar_t* audioQueueLabel = audioStatus.usingRtwq
+            ? L"Real-Time Work Queue"
+            : L"MMCSS Pro Audio";
 
-        wchar_t msg[1536]{};
+        wchar_t msg[1792]{};
         std::swprintf(
-            msg, 1536,
+            msg, 1792,
             L"ReCapture — Visor HDMI de baja latencia (Windows 11)\n\n"
             L"Señal: %dx%d · %.2f fps\n"
             L"Presentación: DXGI FlipDiscard (%ls), Latencia=1, Búferes=%u%ls\n"
             L"Latencia media / máx: %.2f ms / %.2f ms (descartes: %llu)\n"
+            L"Audio WASAPI: %ls (%ls, %.2f ms, %u Hz %u ch · %ls)\n"
             L"Escala HiDPI (PerMonitorV2): %u DPI (%d %%)\n"
             L"Relación de aspecto: %ls\n\n"
             L"Atajos:\n"
@@ -1161,7 +1147,7 @@ struct App {
             L"  • Ctrl+I: HUD técnico en vivo\n"
             L"  • Ctrl+B: Ocultar/mostrar barra flotante y cursor\n"
             L"  • Ctrl+Shift+V: Alternar ALLOW_TEARING (VRR fullscreen)\n"
-            L"  • Clic derecho: Relación de aspecto, opacidad y opciones",
+            L"  • Clic derecho: Salida de audio, aspecto, opacidad y opciones",
             stats.currentWidth > 0 ? stats.currentWidth : fmt.width,
             stats.currentHeight > 0 ? stats.currentHeight : fmt.height,
             fps,
@@ -1171,6 +1157,12 @@ struct App {
             stats.avgLatencyMs,
             stats.maxLatencyMs,
             static_cast<unsigned long long>(mailbox.DroppedFrames()),
+            audioController.ActiveDeviceName().c_str(),
+            audioModeLabel,
+            audioPeriodMs,
+            audioStatus.sampleRate,
+            audioStatus.channels,
+            audioQueueLabel,
             currentDpi,
             scalePct,
             AspectRatioModeLabel(prefs.aspectRatioMode),
@@ -1183,24 +1175,54 @@ struct App {
         ArmUiHideTimer(window);
     }
 
-    void ShowAudioOutputPopup(HWND window, const OverlayLayout& layout) {
-        HMENU menu = CreatePopupMenu();
-        if (!menu) {
-            return;
-        }
-        const auto devices = audioController.ListOutputDevices();
+    void AppendAudioMenuItems(HMENU menu, const std::vector<AudioOutputDeviceInfo>& devices) const {
         const std::wstring selectedId = audioController.SelectedDeviceId();
-        for (size_t i = 0; i < devices.size(); ++i) {
+        const size_t maxEntries = (std::min<size_t>)(devices.size(), 200);
+        for (size_t i = 0; i < maxEntries; ++i) {
             UINT flags = MF_STRING;
             if (devices[i].id == selectedId || (selectedId.empty() && devices[i].isDefault)) {
                 flags |= MF_CHECKED;
             }
             AppendMenuW(menu, flags, kMenuAudioDeviceBase + static_cast<UINT>(i), devices[i].name.c_str());
         }
-        if (!audioController.IsSelectionSupported()) {
+        if (audioController.IsUsingFallbackDevice()) {
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"Selector WASAPI completo en Subfase 2.3");
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0,
+                        L"Dispositivo fijado desconectado (usando predeterminado)");
         }
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING | (audioController.IsExclusiveModeEnabled() ? MF_CHECKED : 0),
+                    kMenuAudioExclusive, L"Modo exclusivo WASAPI (avanzado)");
+    }
+
+    bool HandleAudioMenuCommand(HWND window, UINT cmd, const std::vector<AudioOutputDeviceInfo>& devices) {
+        if (cmd == kMenuAudioExclusive) {
+            const bool next = !audioController.IsExclusiveModeEnabled();
+            if (audioController.SetExclusiveMode(next)) {
+                prefs.audioExclusiveMode = next;
+                PersistPreferencesNow(window);
+            }
+            return true;
+        }
+        const size_t maxEntries = (std::min<size_t>)(devices.size(), 200);
+        if (cmd >= kMenuAudioDeviceBase && cmd < kMenuAudioDeviceBase + maxEntries) {
+            const auto& chosen = devices[cmd - kMenuAudioDeviceBase];
+            if (audioController.SelectDevice(chosen.id)) {
+                prefs.audioOutputDeviceId = chosen.id;
+                PersistPreferencesNow(window);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    void ShowAudioOutputPopup(HWND window, const OverlayLayout& layout) {
+        HMENU menu = CreatePopupMenu();
+        if (!menu) {
+            return;
+        }
+        const auto devices = audioController.ListOutputDevices();
+        AppendAudioMenuItems(menu, devices);
 
         POINT pt{
             static_cast<LONG>(layout.barWindowRect.left + layout.audioOutputBtn.left),
@@ -1215,13 +1237,7 @@ struct App {
         menuTracking = false;
         DestroyMenu(menu);
 
-        if (cmd >= kMenuAudioDeviceBase && cmd < kMenuAudioDeviceBase + devices.size()) {
-            const auto& chosen = devices[cmd - kMenuAudioDeviceBase];
-            if (audioController.SelectDevice(chosen.id)) {
-                prefs.audioOutputDeviceId = chosen.id;
-                PersistPreferencesNow(window);
-            }
-        }
+        HandleAudioMenuCommand(window, cmd, devices);
         ArmUiHideTimer(window);
         PushOverlaySnapshot(window);
     }
@@ -1230,10 +1246,12 @@ struct App {
         HMENU menu = CreatePopupMenu();
         HMENU aspectMenu = CreatePopupMenu();
         HMENU opacityMenu = CreatePopupMenu();
-        if (!menu || !aspectMenu || !opacityMenu) {
+        HMENU audioMenu = CreatePopupMenu();
+        if (!menu || !aspectMenu || !opacityMenu || !audioMenu) {
             if (menu) DestroyMenu(menu);
             if (aspectMenu) DestroyMenu(aspectMenu);
             if (opacityMenu) DestroyMenu(opacityMenu);
+            if (audioMenu) DestroyMenu(audioMenu);
             return;
         }
 
@@ -1256,6 +1274,10 @@ struct App {
                         kMenuAspectBase + static_cast<UINT>(mode), AspectRatioModeLabel(mode));
         }
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(aspectMenu), L"Relación de aspecto");
+
+        const auto audioDevices = audioController.ListOutputDevices();
+        AppendAudioMenuItems(audioMenu, audioDevices);
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(audioMenu), L"Salida de audio");
 
         AppendMenuW(menu, MF_STRING | (prefs.muted ? MF_CHECKED : 0), kMenuMute, L"Silenciar audio\tM");
         AppendMenuW(menu, MF_STRING | (prefs.hudVisible ? MF_CHECKED : 0), kMenuHud, L"HUD técnico\tCtrl+I");
@@ -1306,6 +1328,8 @@ struct App {
             PushOverlaySnapshot(window);
         } else if (cmd == kMenuInfo) {
             ShowInfoDialog(window);
+        } else if (HandleAudioMenuCommand(window, cmd, audioDevices)) {
+            PushOverlaySnapshot(window);
         } else if (cmd >= kMenuAspectBase && cmd <= kMenuAspectBase + static_cast<UINT>(AspectRatioMode::Free)) {
             prefs.aspectRatioMode = static_cast<AspectRatioMode>(cmd - kMenuAspectBase);
             SnapWindowToAspectRatio(window);
@@ -1757,6 +1781,9 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         }
         return 0;
     }
+    case audioStateChangedMessage:
+        app->PushOverlaySnapshot(window);
+        return 0;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT:
@@ -1883,6 +1910,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         app->PersistPreferencesNow(window);
         app->power.Shutdown(window);
         app->capture.Stop(app->audioController);
+        app->audioController.Shutdown();
         app->renderer.Stop();
         PostQuitMessage(0);
         return 0;
@@ -1890,7 +1918,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-int Run(UINT probeDuration, bool previewVideo, bool keepWindow, bool allowTearing) {
+int Run(UINT probeDuration, bool previewVideo, bool keepWindow, bool allowTearing, bool cliExclusiveAudio) {
     auto app = std::make_unique<App>();
     const bool probe = probeDuration != 0;
     const bool interactive = !probe || keepWindow;
@@ -1904,7 +1932,7 @@ int Run(UINT probeDuration, bool previewVideo, bool keepWindow, bool allowTearin
         app->prefs = ViewerPreferences{};
         app->prefs.hudVisible = false;
     }
-    app->SyncAudioState();
+    const bool exclusiveAudio = cliExclusiveAudio || (interactive && app->prefs.audioExclusiveMode);
 
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     WNDCLASSEXW windowClass{};
@@ -1982,6 +2010,13 @@ int Run(UINT probeDuration, bool previewVideo, bool keepWindow, bool allowTearin
 
     RegisterHotPlugNotifications(window, *app);
 
+    app->audioController.Initialize(
+        window,
+        audioStateChangedMessage,
+        interactive ? app->prefs.audioOutputDeviceId : L"",
+        exclusiveAudio);
+    app->SyncAudioState();
+
     app->mailbox.SetFormatNotification(window, formatChangedMessage);
     app->renderer.SetFrameActivityNotification(frameActivityMessage);
     app->renderer.SetStatusText(StatusText(app->state));
@@ -2016,6 +2051,7 @@ int Run(UINT probeDuration, bool previewVideo, bool keepWindow, bool allowTearin
     if (IsWindow(window)) {
         DestroyWindow(window);
     }
+    app->audioController.Shutdown();
     app->power.Shutdown(nullptr);
     return result < 0 ? 1 : static_cast<int>(message.wParam);
 }
@@ -2025,11 +2061,14 @@ int RunFromArguments(int argc, wchar_t** argv) {
     bool previewVideo = true;
     bool keepWindow = false;
     bool allowTearing = false;
+    bool cliExclusiveAudio = false;
     for (int index = 1; index < argc; ++index) {
         if (wcscmp(argv[index], L"--direct-video") == 0) {
             previewVideo = false;
         } else if (wcscmp(argv[index], L"--allow-tearing") == 0) {
             allowTearing = true;
+        } else if (wcscmp(argv[index], L"--wasapi-exclusive") == 0) {
+            cliExclusiveAudio = true;
         } else if (wcscmp(argv[index], L"--probe") == 0 || wcscmp(argv[index], L"--monitor") == 0) {
             keepWindow = wcscmp(argv[index], L"--monitor") == 0;
             probeDuration = 5000;
@@ -2043,14 +2082,14 @@ int RunFromArguments(int argc, wchar_t** argv) {
                 probeDuration = static_cast<UINT>(seconds) * 1000;
             }
         } else {
-            std::fputs("Uso: ReCapture [--probe [segundos] | --monitor [segundos]] [--direct-video] [--allow-tearing]\n", stderr);
+            std::fputs("Uso: ReCapture [--probe [segundos] | --monitor [segundos]] [--direct-video] [--allow-tearing] [--wasapi-exclusive]\n", stderr);
             return 2;
         }
     }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
         return 1;
     }
-    const int result = Run(probeDuration, previewVideo, keepWindow, allowTearing);
+    const int result = Run(probeDuration, previewVideo, keepWindow, allowTearing, cliExclusiveAudio);
     CoUninitialize();
     return result;
 }

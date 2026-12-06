@@ -78,4 +78,7 @@ private:
     std::atomic<uint64_t> droppedFrames_{0};
 };
 
+class AudioRingBuffer;
+
 Microsoft::WRL::ComPtr<IBaseFilter> CreateD3D11VideoSinkFilter(LatestFrameMailbox* mailbox);
+Microsoft::WRL::ComPtr<IBaseFilter> CreatePcmAudioSinkFilter(AudioRingBuffer* ringBuffer);

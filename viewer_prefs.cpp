@@ -313,6 +313,9 @@ ViewerPreferences LoadViewerPreferences(const wchar_t* regSubKey) {
         prefs.clickThroughOpacityPercent = ClampOpacity(dw);
     }
     ReadRegString(key, L"AudioOutputDeviceId", prefs.audioOutputDeviceId);
+    if (ReadRegDword(key, L"AudioExclusiveMode", dw)) {
+        prefs.audioExclusiveMode = (dw != 0);
+    }
     if (ReadRegRect(key, L"StandardWindowRect", prefs.standardWindowRect)) {
         prefs.hasStandardWindowRect = true;
     }
@@ -342,6 +345,7 @@ bool SaveViewerPreferences(const ViewerPreferences& prefs, const wchar_t* regSub
     WriteRegDword(key, L"ViewerMuted", prefs.muted ? 1u : 0u);
     WriteRegDword(key, L"ClickThroughOpacityPercent", ClampOpacity(prefs.clickThroughOpacityPercent));
     WriteRegString(key, L"AudioOutputDeviceId", prefs.audioOutputDeviceId);
+    WriteRegDword(key, L"AudioExclusiveMode", prefs.audioExclusiveMode ? 1u : 0u);
     if (prefs.hasStandardWindowRect) {
         WriteRegRect(key, L"StandardWindowRect", prefs.standardWindowRect);
     }
