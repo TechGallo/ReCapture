@@ -1,4 +1,5 @@
 #include "resource.h"
 
 IDI_RECAPTURE ICON "icons/ReCapture.ico"
+IDR_HD60S_COLD_INIT RCDATA "macos/vendor/hd60s-arm64/data/cold-init-replay.txt"
 IDR_RECAPTURE_MANIFEST 24 "ReCapture.manifest"

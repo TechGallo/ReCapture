@@ -365,6 +365,8 @@ HD60SUsbDiagnostics QueryHD60SUsbDiagnostics(const std::wstring& preferredDirect
         result.instanceId = bestInstanceId;
         result.locationInfo = ReadSetupRegistryString(devs, bestInfo, SPDRP_LOCATION_INFORMATION);
         result.driverVersion = ReadDriverVersionString(devs, bestInfo);
+        result.driverService = ReadSetupRegistryString(devs, bestInfo, SPDRP_SERVICE);
+        result.isWinUsbDriver = (_wcsicmp(result.driverService.c_str(), L"WinUSB") == 0);
 
         DWORD portAddr = 0;
         DWORD regType = 0;

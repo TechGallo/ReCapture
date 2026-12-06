@@ -14,6 +14,17 @@ enum class AspectRatioMode : uint32_t {
     Free = 5,
 };
 
+enum class CaptureBackendPreference : uint32_t {
+    Auto = 0,
+    DirectShow = 1,
+    WinUsb = 2,
+};
+
+enum class WinUsbTransportMode : uint32_t {
+    Isochronous = 0,
+    Bulk = 1,
+};
+
 constexpr int kMinClientWidthDip = 320;
 constexpr int kMinClientHeightDip = 180;
 constexpr int kDefaultStandardClientWidthDip = 960;
@@ -34,6 +45,8 @@ struct ViewerPreferences {
     std::wstring audioOutputDeviceId;
     bool audioExclusiveMode = false;
     uint32_t hd60sAudioInput = 0;  // 0 = Audio HDMI, 1 = Entrada analógica 3,5 mm (Chat Link)
+    CaptureBackendPreference captureBackendPreference = CaptureBackendPreference::Auto;
+    bool winUsbBulkTransport = false;
     uint32_t clickThroughOpacityPercent = kDefaultClickThroughOpacityPercent;
     bool hasStandardWindowRect = false;
     RECT standardWindowRect{};
@@ -43,6 +56,9 @@ struct ViewerPreferences {
 
 int ScaleForDpi(int dip, UINT dpi);
 const wchar_t* AspectRatioModeLabel(AspectRatioMode mode);
+bool IsArm64CompileTarget();
+bool ResolveUseWinUsbBackend(CaptureBackendPreference pref, bool isArm64Build);
+const wchar_t* CaptureBackendPreferenceLabel(CaptureBackendPreference pref);
 double ResolveAspectRatio(AspectRatioMode mode, int srcAspectNum, int srcAspectDen, int srcW, int srcH);
 
 void ComputeNonClientInsets(DWORD style,

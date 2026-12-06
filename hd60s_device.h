@@ -53,6 +53,13 @@ struct HD60SUsbDiagnostics {
     std::wstring instanceId;
     std::wstring locationInfo;
     std::wstring driverVersion;
+    std::wstring driverService;
+    bool isWinUsbDriver = false;
+    bool usingWinUsbBackend = false;
+    bool winUsbBulkActive = false;
+    uint8_t winUsbAltInterface = 0;
+    uint64_t usbTransferCount = 0;
+    uint64_t usbErrorCount = 0;
     bool analogAudioSupported = false;
     bool analogAudioVerified = false;
     HD60SAudioInput activeAudioInput = HD60SAudioInput::Hdmi;

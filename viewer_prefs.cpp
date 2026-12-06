@@ -16,6 +16,13 @@ AspectRatioMode SanitizeAspectRatioMode(uint32_t raw) {
     return AspectRatioMode::Auto;
 }
 
+CaptureBackendPreference SanitizeCaptureBackendPreference(uint32_t raw) {
+    if (raw <= static_cast<uint32_t>(CaptureBackendPreference::WinUsb)) {
+        return static_cast<CaptureBackendPreference>(raw);
+    }
+    return CaptureBackendPreference::Auto;
+}
+
 bool ReadRegDword(HKEY key, const wchar_t* name, DWORD& value) {
     DWORD type = 0;
     DWORD size = sizeof(value);
@@ -86,6 +93,38 @@ const wchar_t* AspectRatioModeLabel(AspectRatioMode mode) {
     case AspectRatioMode::Free: return L"Libre";
     }
     return L"Auto";
+}
+
+bool IsArm64CompileTarget() {
+#if defined(_M_ARM64) || defined(__aarch64__)
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool ResolveUseWinUsbBackend(CaptureBackendPreference pref, bool isArm64Build) {
+    switch (pref) {
+    case CaptureBackendPreference::DirectShow:
+        return false;
+    case CaptureBackendPreference::WinUsb:
+        return true;
+    case CaptureBackendPreference::Auto:
+    default:
+        return isArm64Build;
+    }
+}
+
+const wchar_t* CaptureBackendPreferenceLabel(CaptureBackendPreference pref) {
+    switch (pref) {
+    case CaptureBackendPreference::DirectShow:
+        return L"Controlador oficial (CY3014.X64)";
+    case CaptureBackendPreference::WinUsb:
+        return L"WinUSB (espacio de usuario)";
+    case CaptureBackendPreference::Auto:
+    default:
+        return L"Automático (oficial en x64 / WinUSB en ARM64)";
+    }
 }
 
 double ResolveAspectRatio(AspectRatioMode mode, int srcAspectNum, int srcAspectDen, int srcW, int srcH) {
@@ -319,6 +358,12 @@ ViewerPreferences LoadViewerPreferences(const wchar_t* regSubKey) {
     if (ReadRegDword(key, L"HD60SAudioInput", dw)) {
         prefs.hd60sAudioInput = (dw == 1u) ? 1u : 0u;
     }
+    if (ReadRegDword(key, L"CaptureBackendMode", dw)) {
+        prefs.captureBackendPreference = SanitizeCaptureBackendPreference(dw);
+    }
+    if (ReadRegDword(key, L"HD60SWinUsbBulk", dw)) {
+        prefs.winUsbBulkTransport = (dw != 0);
+    }
     if (ReadRegRect(key, L"StandardWindowRect", prefs.standardWindowRect)) {
         prefs.hasStandardWindowRect = true;
     }
@@ -350,6 +395,8 @@ bool SaveViewerPreferences(const ViewerPreferences& prefs, const wchar_t* regSub
     WriteRegString(key, L"AudioOutputDeviceId", prefs.audioOutputDeviceId);
     WriteRegDword(key, L"AudioExclusiveMode", prefs.audioExclusiveMode ? 1u : 0u);
     WriteRegDword(key, L"HD60SAudioInput", prefs.hd60sAudioInput == 1u ? 1u : 0u);
+    WriteRegDword(key, L"CaptureBackendMode", static_cast<DWORD>(prefs.captureBackendPreference));
+    WriteRegDword(key, L"HD60SWinUsbBulk", prefs.winUsbBulkTransport ? 1u : 0u);
     if (prefs.hasStandardWindowRect) {
         WriteRegRect(key, L"StandardWindowRect", prefs.standardWindowRect);
     }

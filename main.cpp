@@ -16,9 +16,11 @@
 #include <vector>
 
 #include "audio_output_contract.h"
+#include "capture_backend.h"
 #include "d3d11_renderer.h"
 #include "dshow_sink.h"
 #include "hd60s_device.h"
+#include "hd60s_winusb_backend.h"
 #include "overlay_layout.h"
 #include "resource.h"
 #include "viewer_prefs.h"
@@ -32,6 +34,7 @@ constexpr UINT frameActivityMessage = WM_APP + 2;
 constexpr UINT formatChangedMessage = WM_APP + 3;
 constexpr UINT trayIconMessage = WM_APP + 4;
 constexpr UINT audioStateChangedMessage = WM_APP + 5;
+constexpr UINT backendStateMessage = WM_APP + 6;
 
 constexpr UINT_PTR probeTimer = 1;
 constexpr UINT_PTR captureTimer = 2;
@@ -69,6 +72,12 @@ enum ContextMenuId : UINT {
     kMenuAudioExclusive = 1009,
     kMenuAudioInputHdmi = 1010,
     kMenuAudioInputAnalog = 1011,
+    kMenuBackendAuto = 1012,
+    kMenuBackendDirectShow = 1013,
+    kMenuBackendWinUsb = 1014,
+    kMenuWinUsbTransportIsoc = 1015,
+    kMenuWinUsbTransportBulk = 1016,
+    kMenuWinUsbGuide = 1017,
     kMenuAspectBase = 1100,   // + AspectRatioMode
     kMenuOpacityBase = 1200,  // + 40, 55, 70, 85, 100
     kMenuAudioDeviceBase = 1300,
@@ -309,144 +318,151 @@ struct PowerStateController {
     }
 };
 
-struct Capture {
-    ComPtr<IGraphBuilder> graph;
-    ComPtr<IMediaControl> control;
-    ComPtr<IMediaEventEx> events;
-    ComPtr<IBaseFilter> videoSink;
-    ComPtr<IBaseFilter> audioSink;
-    ComPtr<IAMAnalogVideoDecoder> signalDecoder;
-    HD60SUsbDiagnostics usbDiagnostics{};
-    HD60SAudioInputController audioInputController;
-
-    void Start(HWND window,
-               LatestFrameMailbox& mailbox,
-               D3D11Renderer& renderer,
-               WasapiAudioEngine& audioController,
-               bool previewVideo,
-               bool applyPersistedAudioInput,
-               HD60SAudioInput desiredAudioInput) {
-        std::wstring videoDevicePath;
-        auto video = FindSource(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S", &videoDevicePath);
-        if (!video) {
-            throw CaptureError{L"Game Capture HD60 S", HRESULT_FROM_WIN32(ERROR_NOT_FOUND)};
-        }
-        usbDiagnostics = QueryHD60SUsbDiagnostics(videoDevicePath);
-        audioInputController.Attach(video.Get());
-        usbDiagnostics.analogAudioSupported = audioInputController.IsSupported();
-        usbDiagnostics.analogAudioVerified = audioInputController.IsVerified();
-        usbDiagnostics.activeAudioInput = audioInputController.CurrentInput();
-        if (applyPersistedAudioInput && audioInputController.IsSupported()
-            && audioInputController.CurrentInput() != desiredAudioInput) {
-            if (audioInputController.SetInput(desiredAudioInput)) {
-                usbDiagnostics.activeAudioInput = audioInputController.CurrentInput();
-                usbDiagnostics.analogAudioVerified = audioInputController.IsVerified();
+class DirectShowCaptureBackend final : public ICaptureBackend {
+public:
+    CaptureStartResult Start(const CaptureStartOptions& opts,
+                               LatestFrameMailbox& mailbox,
+                               D3D11Renderer& renderer,
+                               WasapiAudioEngine& audioController) override {
+        CaptureStartResult res{};
+        try {
+            std::wstring videoDevicePath;
+            auto video = FindSource(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S", &videoDevicePath);
+            if (!video) {
+                throw CaptureError{L"Game Capture HD60 S", HRESULT_FROM_WIN32(ERROR_NOT_FOUND)};
             }
-        }
-        if (usbDiagnostics.connected) {
-            std::printf("USB HD60 S: VID=0x%04X PID=0x%04X (%ls), velocidad=%ls, entrada=%ls (IKsPropertySet=%d)\n",
-                        usbDiagnostics.vendorId,
-                        usbDiagnostics.productId,
-                        HD60SGenerationLabel(usbDiagnostics.generation),
-                        HD60SUsbSpeedLabel(usbDiagnostics.usbSpeed),
-                        HD60SAudioInputLabel(usbDiagnostics.activeAudioInput),
-                        usbDiagnostics.analogAudioSupported ? 1 : 0);
-            if (usbDiagnostics.IsSpeedBelowSuperSpeed()) {
-                std::fwprintf(stderr,
-                              L"ALERTA USB: HD60 S negoció %ls (se requiere USB 3.0 SuperSpeed).\n",
-                              HD60SUsbSpeedLabel(usbDiagnostics.usbSpeed));
+            usbDiagnostics = QueryHD60SUsbDiagnostics(videoDevicePath);
+            audioInputController.Attach(video.Get());
+            usbDiagnostics.analogAudioSupported = audioInputController.IsSupported();
+            usbDiagnostics.analogAudioVerified = audioInputController.IsVerified();
+            usbDiagnostics.activeAudioInput = audioInputController.CurrentInput();
+            if (opts.applyPersistedAudioInput && audioInputController.IsSupported()
+                && audioInputController.CurrentInput() != opts.desiredAudioInput) {
+                if (audioInputController.SetInput(opts.desiredAudioInput)) {
+                    usbDiagnostics.activeAudioInput = audioInputController.CurrentInput();
+                    usbDiagnostics.analogAudioVerified = audioInputController.IsVerified();
+                }
             }
-        }
-        auto audio = FindSource(CLSID_AudioInputDeviceCategory, L"Game Capture HD60 S Audio");
-        if (!audio) {
-            throw CaptureError{L"Game Capture HD60 S Audio", VFW_E_NOT_FOUND};
-        }
-        video->QueryInterface(IID_IAMAnalogVideoDecoder, reinterpret_cast<void**>(signalDecoder.GetAddressOf()));
-        graph = Create<IGraphBuilder>(CLSID_FilterGraph, L"Crear grafo DirectShow");
-        auto builder = Create<ICaptureGraphBuilder2>(CLSID_CaptureGraphBuilder2, L"Crear grafo de captura");
-        Check(builder->SetFiltergraph(graph.Get()), L"Configurar grafo de captura");
-        Check(graph->AddFilter(video.Get(), L"HD60 S - video"), L"Abrir vídeo de HD60 S");
-        Check(graph->AddFilter(audio.Get(), L"HD60 S - audio"), L"Abrir audio de HD60 S");
+            if (usbDiagnostics.connected) {
+                std::printf("USB HD60 S: VID=0x%04X PID=0x%04X (%ls), velocidad=%ls, entrada=%ls (IKsPropertySet=%d)\n",
+                            usbDiagnostics.vendorId,
+                            usbDiagnostics.productId,
+                            HD60SGenerationLabel(usbDiagnostics.generation),
+                            HD60SUsbSpeedLabel(usbDiagnostics.usbSpeed),
+                            HD60SAudioInputLabel(usbDiagnostics.activeAudioInput),
+                            usbDiagnostics.analogAudioSupported ? 1 : 0);
+                if (usbDiagnostics.IsSpeedBelowSuperSpeed()) {
+                    std::fwprintf(stderr,
+                                  L"ALERTA USB: HD60 S negoció %ls (se requiere USB 3.0 SuperSpeed).\n",
+                                  HD60SUsbSpeedLabel(usbDiagnostics.usbSpeed));
+                }
+            }
+            auto audio = FindSource(CLSID_AudioInputDeviceCategory, L"Game Capture HD60 S Audio");
+            if (!audio) {
+                throw CaptureError{L"Game Capture HD60 S Audio", VFW_E_NOT_FOUND};
+            }
+            video->QueryInterface(IID_IAMAnalogVideoDecoder, reinterpret_cast<void**>(signalDecoder.GetAddressOf()));
+            graph = Create<IGraphBuilder>(CLSID_FilterGraph, L"Crear grafo DirectShow");
+            auto builder = Create<ICaptureGraphBuilder2>(CLSID_CaptureGraphBuilder2, L"Crear grafo de captura");
+            Check(builder->SetFiltergraph(graph.Get()), L"Configurar grafo de captura");
+            Check(graph->AddFilter(video.Get(), L"HD60 S - video"), L"Abrir vídeo de HD60 S");
+            Check(graph->AddFilter(audio.Get(), L"HD60 S - audio"), L"Abrir audio de HD60 S");
 
-        videoSink = CreateD3D11VideoSinkFilter(&mailbox);
-        if (!videoSink) {
-            Check(E_OUTOFMEMORY, L"Crear renderizador D3D11");
+            videoSink = CreateD3D11VideoSinkFilter(&mailbox);
+            if (!videoSink) {
+                Check(E_OUTOFMEMORY, L"Crear renderizador D3D11");
+            }
+            Check(graph->AddFilter(videoSink.Get(), L"D3D11 Video Sink"), L"Añadir renderizador de vídeo");
+
+            ComPtr<IPin> videoPin;
+            Check(builder->FindPin(video.Get(), PINDIR_OUTPUT, &PIN_CATEGORY_CAPTURE,
+                                   &MEDIATYPE_Video, TRUE, 0, &videoPin), L"Encontrar salida de vídeo");
+            Prefer1080p60(videoPin.Get());
+            if (opts.previewVideo) {
+                const HRESULT result = builder->RenderStream(&PIN_CATEGORY_PREVIEW, &MEDIATYPE_Video,
+                                                              video.Get(), nullptr, videoSink.Get());
+                Check(result, L"Conectar vista previa al renderizador");
+                std::puts(result == VFW_S_NOPREVIEWPIN ? "Video: vista previa (Smart Tee)."
+                                                     : "Video: salida de vista previa del controlador.");
+            } else {
+                Check(builder->RenderStream(nullptr, nullptr, videoPin.Get(), nullptr, videoSink.Get()),
+                      L"Conectar vídeo al renderizador");
+                std::puts("Video: salida de captura directa.");
+            }
+
+            audioSink = CreatePcmAudioSinkFilter(audioController.RingBuffer());
+            if (!audioSink) {
+                Check(E_OUTOFMEMORY, L"Crear sumidero PCM de audio");
+            }
+            Check(graph->AddFilter(audioSink.Get(), L"WASAPI PCM Audio Sink"), L"Añadir sumidero de audio");
+            ComPtr<IPin> audioPin;
+            Check(builder->FindPin(audio.Get(), PINDIR_OUTPUT, nullptr, &MEDIATYPE_Audio, TRUE, 0, &audioPin),
+                  L"Encontrar salida de audio");
+            Check(builder->RenderStream(nullptr, nullptr, audioPin.Get(), nullptr, audioSink.Get()),
+                  L"Conectar audio al sumidero WASAPI");
+
+            MediaType connectedVideo;
+            ComPtr<IPin> rendererInput;
+            Check(builder->FindPin(videoSink.Get(), PINDIR_INPUT, nullptr, nullptr, FALSE, 0,
+                                   &rendererInput), L"Encontrar entrada del renderizador");
+            Check(rendererInput->ConnectionMediaType(&connectedVideo.value), L"Leer formato real de vídeo");
+            const auto format = ReadVideoFormat(connectedVideo.value);
+            const double fps = format.frameTime > 0 ? 10000000.0 / format.frameTime : 0.0;
+            std::printf("Video: %ldx%ld, %.2f fps, formato 0x%08lX\n",
+                        format.width, format.height, fps, connectedVideo.value.subtype.Data1);
+            MediaType connectedAudio;
+            Check(audioPin->ConnectionMediaType(&connectedAudio.value), L"Leer formato real de audio");
+            if (connectedAudio.value.formattype == FORMAT_WaveFormatEx
+                && connectedAudio.value.cbFormat >= sizeof(PCMWAVEFORMAT)) {
+                const auto& wave = *reinterpret_cast<const WAVEFORMATEX*>(connectedAudio.value.pbFormat);
+                std::printf("Audio: %lu Hz, %u canales, %u bits\n",
+                            wave.nSamplesPerSec, wave.nChannels, wave.wBitsPerSample);
+            }
+
+            // The HD60 S sends fixed 10 ms PCM blocks with jitter in their timestamps.
+            // Deliver live PCM samples as they arrive to our non-blocking ring buffer + WASAPI clock.
+            ComPtr<IMediaFilter> graphFilter;
+            Check(graph.As(&graphFilter), L"Consultar reloj del grafo");
+            Check(graphFilter->SetSyncSource(nullptr), L"Desactivar el reloj de presentación");
+
+            Check(graph.As(&control), L"Consultar control de reproducción");
+            Check(graph->QueryInterface(IID_IMediaEventEx, reinterpret_cast<void**>(events.GetAddressOf())),
+                  L"Consultar eventos de captura");
+            Check(events->SetNotifyWindow(reinterpret_cast<OAHWND>(opts.window), opts.graphMessage, 0),
+                  L"Activar eventos de captura");
+            mailbox.ResetMetrics();
+            renderer.ResetMetrics();
+            audioController.ResetTelemetry();
+            Check(control->Run(), L"Iniciar reproducción");
+            std::puts("Reproduccion iniciada.");
+            res.started = true;
+            return res;
+        } catch (const CaptureError& error) {
+            Stop(audioController);
+            res.started = false;
+            res.errorCode = error.code;
+            res.operation = error.operation ? error.operation : L"Error de captura";
+            switch (error.code) {
+            case HRESULT_FROM_WIN32(ERROR_NOT_FOUND):
+            case HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED):
+            case HRESULT_FROM_WIN32(ERROR_DEV_NOT_EXIST):
+            case HRESULT_FROM_WIN32(ERROR_NO_SUCH_DEVICE):
+                res.failureState = CaptureSignalState::Missing;
+                break;
+            case HRESULT_FROM_WIN32(ERROR_BUSY):
+            case HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE):
+            case HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION):
+                res.failureState = CaptureSignalState::Busy;
+                break;
+            default:
+                res.failureState = CaptureSignalState::Failed;
+                break;
+            }
+            return res;
         }
-        Check(graph->AddFilter(videoSink.Get(), L"D3D11 Video Sink"), L"Añadir renderizador de vídeo");
-
-        ComPtr<IPin> videoPin;
-        Check(builder->FindPin(video.Get(), PINDIR_OUTPUT, &PIN_CATEGORY_CAPTURE,
-                               &MEDIATYPE_Video, TRUE, 0, &videoPin), L"Encontrar salida de vídeo");
-        Prefer1080p60(videoPin.Get());
-        if (previewVideo) {
-            const HRESULT result = builder->RenderStream(&PIN_CATEGORY_PREVIEW, &MEDIATYPE_Video,
-                                                          video.Get(), nullptr, videoSink.Get());
-            Check(result, L"Conectar vista previa al renderizador");
-            std::puts(result == VFW_S_NOPREVIEWPIN ? "Video: vista previa (Smart Tee)."
-                                                 : "Video: salida de vista previa del controlador.");
-        } else {
-            Check(builder->RenderStream(nullptr, nullptr, videoPin.Get(), nullptr, videoSink.Get()),
-                  L"Conectar vídeo al renderizador");
-            std::puts("Video: salida de captura directa.");
-        }
-
-        audioSink = CreatePcmAudioSinkFilter(audioController.RingBuffer());
-        if (!audioSink) {
-            Check(E_OUTOFMEMORY, L"Crear sumidero PCM de audio");
-        }
-        Check(graph->AddFilter(audioSink.Get(), L"WASAPI PCM Audio Sink"), L"Añadir sumidero de audio");
-        ComPtr<IPin> audioPin;
-        Check(builder->FindPin(audio.Get(), PINDIR_OUTPUT, nullptr, &MEDIATYPE_Audio, TRUE, 0, &audioPin),
-              L"Encontrar salida de audio");
-        Check(builder->RenderStream(nullptr, nullptr, audioPin.Get(), nullptr, audioSink.Get()),
-              L"Conectar audio al sumidero WASAPI");
-
-        MediaType connectedVideo;
-        ComPtr<IPin> rendererInput;
-        Check(builder->FindPin(videoSink.Get(), PINDIR_INPUT, nullptr, nullptr, FALSE, 0,
-                               &rendererInput), L"Encontrar entrada del renderizador");
-        Check(rendererInput->ConnectionMediaType(&connectedVideo.value), L"Leer formato real de vídeo");
-        const auto format = ReadVideoFormat(connectedVideo.value);
-        const double fps = format.frameTime > 0 ? 10000000.0 / format.frameTime : 0.0;
-        std::printf("Video: %ldx%ld, %.2f fps, formato 0x%08lX\n",
-                    format.width, format.height, fps, connectedVideo.value.subtype.Data1);
-        MediaType connectedAudio;
-        Check(audioPin->ConnectionMediaType(&connectedAudio.value), L"Leer formato real de audio");
-        if (connectedAudio.value.formattype == FORMAT_WaveFormatEx
-            && connectedAudio.value.cbFormat >= sizeof(PCMWAVEFORMAT)) {
-            const auto& wave = *reinterpret_cast<const WAVEFORMATEX*>(connectedAudio.value.pbFormat);
-            std::printf("Audio: %lu Hz, %u canales, %u bits\n",
-                        wave.nSamplesPerSec, wave.nChannels, wave.wBitsPerSample);
-        }
-
-        // The HD60 S sends fixed 10 ms PCM blocks with jitter in their timestamps.
-        // Deliver live PCM samples as they arrive to our non-blocking ring buffer + WASAPI clock.
-        ComPtr<IMediaFilter> graphFilter;
-        Check(graph.As(&graphFilter), L"Consultar reloj del grafo");
-        Check(graphFilter->SetSyncSource(nullptr), L"Desactivar el reloj de presentación");
-
-        Check(graph.As(&control), L"Consultar control de reproducción");
-        Check(graph->QueryInterface(IID_IMediaEventEx, reinterpret_cast<void**>(events.GetAddressOf())),
-              L"Consultar eventos de captura");
-        Check(events->SetNotifyWindow(reinterpret_cast<OAHWND>(window), graphMessage, 0),
-              L"Activar eventos de captura");
-        mailbox.ResetMetrics();
-        renderer.ResetMetrics();
-        audioController.ResetTelemetry();
-        Check(control->Run(), L"Iniciar reproducción");
-        std::puts("Reproduccion iniciada.");
     }
 
-    bool SetAudioInput(HD60SAudioInput mode) {
-        if (!audioInputController.SetInput(mode)) {
-            return false;
-        }
-        usbDiagnostics.activeAudioInput = audioInputController.CurrentInput();
-        usbDiagnostics.analogAudioVerified = audioInputController.IsVerified();
-        return true;
-    }
-
-    void Stop(WasapiAudioEngine& audioController) {
+    void Stop(WasapiAudioEngine& audioController) override {
         audioController.SetPlaybackActive(false);
         if (events) {
             events->SetNotifyWindow(0, 0, 0);
@@ -465,89 +481,157 @@ struct Capture {
         graph.Reset();
     }
 
-    bool ReportProbe(const LatestFrameMailbox& mailbox,
-                     const D3D11Renderer& renderer,
-                     const WasapiAudioEngine& audioController,
-                     const PowerStateController& power,
-                     const wchar_t* linkStateLabel,
-                     uint64_t drawn) const {
-        const auto audio = audioController.GetTelemetry();
-        const auto audioStatus = audioController.GetStatus();
-        std::printf("Interrupciones de audio: %llu.\n", static_cast<unsigned long long>(audio.underrunBreaks));
-        std::printf("Silencio insertado (ms): %llu.\n", static_cast<unsigned long long>(audio.silenceInsertedMs));
-        std::printf("Discontinuidades de audio: %llu.\n", static_cast<unsigned long long>(audio.inputDiscontinuities));
-        std::printf("Duracion del ultimo bloque de audio (ms): %u.\n", audio.lastBlockDurationMs);
-        std::printf("Modo de ajuste del reloj: %u.\n", audio.clockAdjustMode);
-        std::printf("Frecuencia del ajuste (Hz): %u.\n", audio.effectiveRateHz);
-        std::printf("Ocupacion del bufer (%%): %u.\n", audio.bufferFullnessPercent);
-        if (audioStatus.initialized) {
-            const double periodMs = audioStatus.sampleRate > 0
-                ? (1000.0 * static_cast<double>(audioStatus.enginePeriodFrames)
-                   / static_cast<double>(audioStatus.sampleRate))
-                : 0.0;
-            const char* modeStr = audioStatus.exclusiveActive
-                ? "Exclusivo"
-                : (audioStatus.usingLowLatencyShared ? "IAudioClient3" : "Compartido");
-            const char* queueStr = audioStatus.usingRtwq ? "Real-Time Work Queue" : "MMCSS Pro Audio";
-            std::printf("Motor de audio WASAPI: %ls (%s, periodo %u muestras / %.2f ms, bufer %u muestras, %u Hz %u ch %u bits, cola %s).\n",
-                        audioStatus.deviceName.c_str(),
-                        modeStr,
-                        audioStatus.enginePeriodFrames,
-                        periodMs,
-                        audioStatus.bufferFrames,
-                        audioStatus.sampleRate,
-                        audioStatus.channels,
-                        audioStatus.validBitsPerSample,
-                        queueStr);
-        }
-        const auto stats = renderer.GetStats();
-        const uint64_t received = mailbox.ReceivedFrames();
-        const uint64_t dropped = mailbox.DroppedFrames();
-        std::printf("Fotogramas recibidos: %llu.\n", static_cast<unsigned long long>(received));
-        std::printf("Fotogramas presentados: %llu.\n", static_cast<unsigned long long>(drawn));
-        std::printf("Descartados en el renderizador: %llu.\n", static_cast<unsigned long long>(dropped));
-        if (stats.avgLatencyMs > 0.0 || stats.maxLatencyMs > 0.0) {
-            std::printf("Latencia recepcion a presentacion (ms): media %.2f, maximo %.2f.\n",
-                        stats.avgLatencyMs, stats.maxLatencyMs);
-        }
-        std::printf("Presentacion DXGI: FlipDiscard (%s), MaxFrameLatency=1, BufferCount=%u, AllowTearing=%d (soportado=%d).\n",
-                    stats.usingCompositionSwapChain ? "DirectComposition" : "Hwnd",
-                    stats.bufferCount,
-                    stats.tearingActive ? 1 : 0,
-                    stats.tearingSupported ? 1 : 0);
-        std::printf("Resolucion activa renderizador: %dx%d (cambios de formato=%llu, reasignaciones textura GPU=%llu).\n",
-                    stats.currentWidth,
-                    stats.currentHeight,
-                    static_cast<unsigned long long>(mailbox.FormatChanges()),
-                    static_cast<unsigned long long>(stats.textureReallocations));
-        std::printf("Estado de energia (SetThreadExecutionState): %s (activaciones=%llu, liberaciones=%llu).\n",
-                    power.assertionActive ? "activo" : "liberado",
-                    static_cast<unsigned long long>(power.acquireCount),
-                    static_cast<unsigned long long>(power.releaseCount));
-        if (usbDiagnostics.connected) {
-            std::printf("Diagnostico USB HD60 S: VID=0x%04X, PID=0x%04X (%ls), velocidad=%ls, puerto=%u, controlador=%ls.\n",
-                        usbDiagnostics.vendorId,
-                        usbDiagnostics.productId,
-                        HD60SGenerationLabel(usbDiagnostics.generation),
-                        HD60SUsbSpeedLabel(usbDiagnostics.usbSpeed),
-                        usbDiagnostics.portNumber,
-                        usbDiagnostics.driverVersion.empty() ? L"CY3014.X64" : usbDiagnostics.driverVersion.c_str());
-            if (usbDiagnostics.IsSpeedBelowSuperSpeed()) {
-                std::puts("ALERTA USB: enlace USB 2.0 detectado (se requiere USB 3.0 SuperSpeed).");
-            }
-        } else {
-            std::puts("Diagnostico USB HD60 S: capturadora no detectada en el bus USB.");
-        }
-        std::printf("Entrada de audio HD60 S: %ls (IKsPropertySet soportado=%d, verificado=%d).\n",
-                    HD60SAudioInputLabel(usbDiagnostics.activeAudioInput),
-                    usbDiagnostics.analogAudioSupported ? 1 : 0,
-                    usbDiagnostics.analogAudioVerified ? 1 : 0);
-        std::printf("Estado del enlace HD60 S: %ls.\n", linkStateLabel ? linkStateLabel : L"Desconocido");
-        return drawn > 0;
+    bool IsRunning() const override {
+        return control != nullptr;
     }
+
+    CapturePollResult PollSignal(const LatestFrameMailbox& mailbox,
+                                 uint64_t& lastObservedFrames,
+                                 ULONGLONG& lastFrameTick,
+                                 CaptureSignalState currentState) override {
+        CapturePollResult out{};
+        const ULONGLONG now = GetTickCount64();
+        const uint64_t currentReceived = mailbox.ReceivedFrames();
+        if (currentReceived != lastObservedFrames) {
+            lastObservedFrames = currentReceived;
+            lastFrameTick = now;
+        }
+        const bool framesStalled = (now - lastFrameTick) >= frameStallTimeoutMs;
+
+        LONG locked = 0;
+        const HRESULT result = signalDecoder
+            ? signalDecoder->get_HorizontalLocked(&locked) : E_NOINTERFACE;
+        if (result == S_OK) {
+            if (!locked) {
+                out.nextState = CaptureSignalState::NoSignal;
+            } else if (framesStalled) {
+                if (!IsDevicePresent()) {
+                    out.shouldDisconnect = true;
+                    out.disconnectReason = CaptureSignalState::Missing;
+                } else {
+                    out.nextState = CaptureSignalState::NoSignal;
+                }
+            } else {
+                out.nextState = CaptureSignalState::Playing;
+            }
+        } else if (result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
+                   || result == HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED)
+                   || result == HRESULT_FROM_WIN32(ERROR_DEV_NOT_EXIST)
+                   || result == HRESULT_FROM_WIN32(ERROR_NO_SUCH_DEVICE)) {
+            out.shouldDisconnect = true;
+            out.disconnectReason = CaptureSignalState::Missing;
+        } else if (!IsDevicePresent()) {
+            out.shouldDisconnect = true;
+            out.disconnectReason = CaptureSignalState::Missing;
+        } else if (framesStalled) {
+            out.nextState = CaptureSignalState::NoSignal;
+        } else if (currentState != CaptureSignalState::NoSignal || result == E_NOINTERFACE) {
+            out.nextState = CaptureSignalState::Playing;
+        } else {
+            out.nextState = currentState;
+        }
+        return out;
+    }
+
+    bool HandleBackendMessage(UINT message, CaptureSignalState& outDisconnectReason) override {
+        if (message != graphMessage) {
+            return false;
+        }
+        long code = 0;
+        LONG_PTR first = 0;
+        LONG_PTR second = 0;
+        bool deviceLost = false;
+        bool failed = false;
+        HRESULT failure = E_FAIL;
+        while (events && events->GetEvent(&code, &first, &second, 0) == S_OK) {
+            if (code == EC_DEVICE_LOST) {
+                deviceLost = true;
+            } else if (code == EC_ERRORABORT || code == EC_ERROR_STILLPLAYING) {
+                failed = true;
+                failure = static_cast<HRESULT>(first);
+            } else if (code == EC_VIDEO_SIZE_CHANGED) {
+                std::fwprintf(stderr,
+                              L"Evento DirectShow EC_VIDEO_SIZE_CHANGED: %ux%u\n",
+                              static_cast<unsigned>(LOWORD(first)),
+                              static_cast<unsigned>(HIWORD(first)));
+            }
+            events->FreeEventParams(code, first, second);
+        }
+        if (deviceLost || failed) {
+            if (deviceLost) {
+                outDisconnectReason = CaptureSignalState::Missing;
+            } else {
+                switch (failure) {
+                case HRESULT_FROM_WIN32(ERROR_NOT_FOUND):
+                case HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED):
+                case HRESULT_FROM_WIN32(ERROR_DEV_NOT_EXIST):
+                case HRESULT_FROM_WIN32(ERROR_NO_SUCH_DEVICE):
+                    outDisconnectReason = CaptureSignalState::Missing;
+                    break;
+                case HRESULT_FROM_WIN32(ERROR_BUSY):
+                case HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE):
+                case HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION):
+                    outDisconnectReason = CaptureSignalState::Busy;
+                    break;
+                default:
+                    outDisconnectReason = CaptureSignalState::Failed;
+                    break;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool IsDevicePresent() const override {
+        return IsSourcePresent(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S");
+    }
+
+    bool SetAudioInput(HD60SAudioInput mode) override {
+        if (!audioInputController.SetInput(mode)) {
+            return false;
+        }
+        usbDiagnostics.activeAudioInput = audioInputController.CurrentInput();
+        usbDiagnostics.analogAudioVerified = audioInputController.IsVerified();
+        return true;
+    }
+
+    void RefreshUsbDiagnostics(const std::wstring& devicePath) override {
+        const bool keepSupported = audioInputController.IsSupported();
+        const bool keepVerified = audioInputController.IsVerified();
+        const HD60SAudioInput keepInput = audioInputController.CurrentInput();
+        usbDiagnostics = QueryHD60SUsbDiagnostics(devicePath);
+        if (usbDiagnostics.connected && keepSupported) {
+            usbDiagnostics.analogAudioSupported = true;
+            usbDiagnostics.analogAudioVerified = keepVerified;
+            usbDiagnostics.activeAudioInput = keepInput;
+        }
+    }
+
+    HD60SUsbDiagnostics GetUsbDiagnostics() const override {
+        return usbDiagnostics;
+    }
+
+    bool IsWinUsbBackend() const override {
+        return false;
+    }
+
+    const wchar_t* BackendName() const override {
+        return L"DirectShow (CY3014.X64)";
+    }
+
+private:
+    ComPtr<IGraphBuilder> graph;
+    ComPtr<IMediaControl> control;
+    ComPtr<IMediaEventEx> events;
+    ComPtr<IBaseFilter> videoSink;
+    ComPtr<IBaseFilter> audioSink;
+    ComPtr<IAMAnalogVideoDecoder> signalDecoder;
+    HD60SUsbDiagnostics usbDiagnostics{};
+    HD60SAudioInputController audioInputController;
 };
 
-enum class ViewerState { Connecting, Playing, NoSignal, Missing, Busy, Failed };
+using ViewerState = CaptureSignalState;
 
 const wchar_t* StatusText(ViewerState state) {
     switch (state) {
@@ -556,25 +640,104 @@ const wchar_t* StatusText(ViewerState state) {
     case ViewerState::NoSignal: return L"Sin señal";
     case ViewerState::Missing: return L"Capturadora no encontrada";
     case ViewerState::Busy: return L"Capturadora ocupada";
+    case ViewerState::Usb2Limited: return L"Enlace USB 2.0 detectado — conecta la HD60 S a un puerto/cable USB 3.0 SuperSpeed";
+    case ViewerState::WinUsbDriverRequired: return L"Controlador WinUSB no instalado (VID 0x0FD9)";
     case ViewerState::Failed: return L"No se puede iniciar la captura";
     }
     return L"";
 }
 
-ViewerState ErrorState(HRESULT error) {
-    switch (error) {
-    case HRESULT_FROM_WIN32(ERROR_NOT_FOUND):
-    case HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED):
-    case HRESULT_FROM_WIN32(ERROR_DEV_NOT_EXIST):
-    case HRESULT_FROM_WIN32(ERROR_NO_SUCH_DEVICE):
-        return ViewerState::Missing;
-    case HRESULT_FROM_WIN32(ERROR_BUSY):
-    case HRESULT_FROM_WIN32(ERROR_DEVICE_IN_USE):
-    case HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION):
-        return ViewerState::Busy;
-    default:
-        return ViewerState::Failed;
+bool ReportProbeSummary(const ICaptureBackend& capture,
+                        const LatestFrameMailbox& mailbox,
+                        const D3D11Renderer& renderer,
+                        const WasapiAudioEngine& audioController,
+                        const PowerStateController& power,
+                        const wchar_t* linkStateLabel,
+                        uint64_t drawn) {
+    const auto audio = audioController.GetTelemetry();
+    const auto audioStatus = audioController.GetStatus();
+    std::printf("Interrupciones de audio: %llu.\n", static_cast<unsigned long long>(audio.underrunBreaks));
+    std::printf("Silencio insertado (ms): %llu.\n", static_cast<unsigned long long>(audio.silenceInsertedMs));
+    std::printf("Discontinuidades de audio: %llu.\n", static_cast<unsigned long long>(audio.inputDiscontinuities));
+    std::printf("Duracion del ultimo bloque de audio (ms): %u.\n", audio.lastBlockDurationMs);
+    std::printf("Modo de ajuste del reloj: %u.\n", audio.clockAdjustMode);
+    std::printf("Frecuencia del ajuste (Hz): %u.\n", audio.effectiveRateHz);
+    std::printf("Ocupacion del bufer (%%): %u.\n", audio.bufferFullnessPercent);
+    if (audioStatus.initialized) {
+        const double periodMs = audioStatus.sampleRate > 0
+            ? (1000.0 * static_cast<double>(audioStatus.enginePeriodFrames)
+               / static_cast<double>(audioStatus.sampleRate))
+            : 0.0;
+        const char* modeStr = audioStatus.exclusiveActive
+            ? "Exclusivo"
+            : (audioStatus.usingLowLatencyShared ? "IAudioClient3" : "Compartido");
+        const char* queueStr = audioStatus.usingRtwq ? "Real-Time Work Queue" : "MMCSS Pro Audio";
+        std::printf("Motor de audio WASAPI: %ls (%s, periodo %u muestras / %.2f ms, bufer %u muestras, %u Hz %u ch %u bits, cola %s).\n",
+                    audioStatus.deviceName.c_str(),
+                    modeStr,
+                    audioStatus.enginePeriodFrames,
+                    periodMs,
+                    audioStatus.bufferFrames,
+                    audioStatus.sampleRate,
+                    audioStatus.channels,
+                    audioStatus.validBitsPerSample,
+                    queueStr);
     }
+    const auto stats = renderer.GetStats();
+    const uint64_t received = mailbox.ReceivedFrames();
+    const uint64_t dropped = mailbox.DroppedFrames();
+    std::printf("Fotogramas recibidos: %llu.\n", static_cast<unsigned long long>(received));
+    std::printf("Fotogramas presentados: %llu.\n", static_cast<unsigned long long>(drawn));
+    std::printf("Descartados en el renderizador: %llu.\n", static_cast<unsigned long long>(dropped));
+    if (stats.avgLatencyMs > 0.0 || stats.maxLatencyMs > 0.0) {
+        std::printf("Latencia recepcion a presentacion (ms): media %.2f, maximo %.2f.\n",
+                    stats.avgLatencyMs, stats.maxLatencyMs);
+    }
+    std::printf("Presentacion DXGI: FlipDiscard (%s), MaxFrameLatency=1, BufferCount=%u, AllowTearing=%d (soportado=%d).\n",
+                stats.usingCompositionSwapChain ? "DirectComposition" : "Hwnd",
+                stats.bufferCount,
+                stats.tearingActive ? 1 : 0,
+                stats.tearingSupported ? 1 : 0);
+    std::printf("Resolucion activa renderizador: %dx%d (cambios de formato=%llu, reasignaciones textura GPU=%llu).\n",
+                stats.currentWidth,
+                stats.currentHeight,
+                static_cast<unsigned long long>(mailbox.FormatChanges()),
+                static_cast<unsigned long long>(stats.textureReallocations));
+    std::printf("Estado de energia (SetThreadExecutionState): %s (activaciones=%llu, liberaciones=%llu).\n",
+                power.assertionActive ? "activo" : "liberado",
+                static_cast<unsigned long long>(power.acquireCount),
+                static_cast<unsigned long long>(power.releaseCount));
+    const auto usbDiagnostics = capture.GetUsbDiagnostics();
+    if (usbDiagnostics.connected) {
+        std::printf("Diagnostico USB HD60 S: VID=0x%04X, PID=0x%04X (%ls), velocidad=%ls, puerto=%u, controlador=%ls.\n",
+                    usbDiagnostics.vendorId,
+                    usbDiagnostics.productId,
+                    HD60SGenerationLabel(usbDiagnostics.generation),
+                    HD60SUsbSpeedLabel(usbDiagnostics.usbSpeed),
+                    usbDiagnostics.portNumber,
+                    usbDiagnostics.driverVersion.empty() ? L"CY3014.X64" : usbDiagnostics.driverVersion.c_str());
+        if (usbDiagnostics.IsSpeedBelowSuperSpeed()) {
+            std::puts("ALERTA USB: enlace USB 2.0 detectado (se requiere USB 3.0 SuperSpeed).");
+        }
+    } else {
+        std::puts("Diagnostico USB HD60 S: capturadora no detectada en el bus USB.");
+    }
+    std::printf("Entrada de audio HD60 S: %ls (%s soportado=%d, verificado=%d).\n",
+                HD60SAudioInputLabel(usbDiagnostics.activeAudioInput),
+                capture.IsWinUsbBackend() ? "CS42L51" : "IKsPropertySet",
+                usbDiagnostics.analogAudioSupported ? 1 : 0,
+                usbDiagnostics.analogAudioVerified ? 1 : 0);
+    std::printf("Estado del enlace HD60 S: %ls.\n", linkStateLabel ? linkStateLabel : L"Desconocido");
+    std::printf("Backend de captura: %ls (servicio=%ls).\n",
+                capture.BackendName(),
+                usbDiagnostics.driverService.empty() ? L"desconocido" : usbDiagnostics.driverService.c_str());
+    if (capture.IsWinUsbBackend()) {
+        std::printf("Transporte WinUSB: alt=%u, transferencias=%llu, errores=%llu.\n",
+                    usbDiagnostics.winUsbAltInterface,
+                    static_cast<unsigned long long>(usbDiagnostics.usbTransferCount),
+                    static_cast<unsigned long long>(usbDiagnostics.usbErrorCount));
+    }
+    return drawn > 0;
 }
 
 void ApplyDwmAttributes(HWND hwnd, bool fullscreen) {
@@ -598,7 +761,7 @@ struct Probe {
     bool hasRate = false;
 
     void Tick(HWND window,
-              Capture& capture,
+              ICaptureBackend& capture,
               WasapiAudioEngine& audioController,
               const LatestFrameMailbox& mailbox,
               const D3D11Renderer& renderer,
@@ -623,12 +786,13 @@ struct Probe {
         if (hasRate) {
             std::printf("Peor intervalo de aproximadamente 1 s: %.1f fps.\n", worstRate);
         }
-        const bool rendered = capture.ReportProbe(mailbox, renderer, audioController, power, linkStateLabel, drawn);
+        const bool rendered = ReportProbeSummary(
+            capture, mailbox, renderer, audioController, power, linkStateLabel, drawn);
         std::fflush(stdout);
         KillTimer(window, probeTimer);
         durationMs = 0;
         if (keepWindow) {
-            if (!capture.control) {
+            if (!capture.IsRunning()) {
                 SetTimer(window, captureTimer, retryMs, nullptr);
             }
             return;
@@ -643,7 +807,7 @@ struct App {
     LatestFrameMailbox mailbox;
     D3D11Renderer renderer;
     WasapiAudioEngine audioController;
-    Capture capture;
+    std::unique_ptr<ICaptureBackend> capture;
     PowerStateController power;
     ViewerPreferences prefs{};
     ViewerState state = ViewerState::Connecting;
@@ -651,6 +815,9 @@ struct App {
     Probe probe;
     bool previewVideo = true;
     bool persistPreferences = true;
+    bool hasCliBackendOverride = false;
+    CaptureBackendPreference cliBackendOverride = CaptureBackendPreference::Auto;
+    bool cliBulkOverride = false;
     bool connecting = false;
     bool isFullscreen = false;
     bool miniMonitorActive = false;
@@ -683,6 +850,21 @@ struct App {
     HDEVNOTIFY usbNotifyHandle = nullptr;
     HDEVNOTIFY captureNotifyHandle = nullptr;
 
+    CaptureBackendPreference EffectiveBackendPreference() const {
+        return hasCliBackendOverride ? cliBackendOverride : prefs.captureBackendPreference;
+    }
+
+    bool EffectiveWinUsbBulk() const {
+        return cliBulkOverride || prefs.winUsbBulkTransport;
+    }
+
+    std::unique_ptr<ICaptureBackend> CreateSelectedBackend() const {
+        if (ResolveUseWinUsbBackend(EffectiveBackendPreference(), IsArm64CompileTarget())) {
+            return CreateWinUsbCaptureBackend();
+        }
+        return std::make_unique<DirectShowCaptureBackend>();
+    }
+
     double CurrentLockedAspectRatio() const {
         const auto fmt = mailbox.CurrentFormat();
         return ResolveAspectRatio(prefs.aspectRatioMode, fmt.aspectNum, fmt.aspectDen, fmt.width, fmt.height);
@@ -692,8 +874,16 @@ struct App {
         if (s == ViewerState::Playing) {
             return {};
         }
+        const auto diag = capture ? capture->GetUsbDiagnostics() : HD60SUsbDiagnostics{};
+        if (s == ViewerState::WinUsbDriverRequired) {
+            const std::wstring currentDrv = diag.driverService.empty()
+                ? L"no detectado"
+                : diag.driverService;
+            return L"Modo WinUSB activo — controlador WinUSB no instalado (actual: " + currentDrv
+                + L")\nClic derecho → «Backend HD60 S (avanzado)» para guía de Zadig o volver a CY3014.X64";
+        }
         std::wstring text = StatusText(s);
-        if (capture.usbDiagnostics.IsSpeedBelowSuperSpeed()) {
+        if (s != ViewerState::Usb2Limited && diag.IsSpeedBelowSuperSpeed()) {
             text += L"\n⚠ Enlace USB 2.0 detectado — conecta la HD60 S a un puerto/cable USB 3.0 SuperSpeed";
         }
         return text;
@@ -706,20 +896,16 @@ struct App {
         case ViewerState::Connecting: return L"Conectando";
         case ViewerState::Missing: return L"Capturadora no encontrada";
         case ViewerState::Busy: return L"Capturadora ocupada";
+        case ViewerState::Usb2Limited: return L"Enlace USB 2.0 (requiere USB 3.0)";
+        case ViewerState::WinUsbDriverRequired: return L"Requiere controlador WinUSB";
         case ViewerState::Failed: return L"Error de captura";
         }
         return L"Desconocido";
     }
 
     void RefreshUsbDiagnostics(HWND window, const std::wstring& devicePath = L"") {
-        const bool keepSupported = capture.audioInputController.IsSupported();
-        const bool keepVerified = capture.audioInputController.IsVerified();
-        const HD60SAudioInput keepInput = capture.audioInputController.CurrentInput();
-        capture.usbDiagnostics = QueryHD60SUsbDiagnostics(devicePath);
-        if (capture.usbDiagnostics.connected && keepSupported) {
-            capture.usbDiagnostics.analogAudioSupported = true;
-            capture.usbDiagnostics.analogAudioVerified = keepVerified;
-            capture.usbDiagnostics.activeAudioInput = keepInput;
+        if (capture) {
+            capture->RefreshUsbDiagnostics(devicePath);
         }
         if (window && IsWindow(window)) {
             renderer.SetStatusText(BuildStatusMessage(state).c_str());
@@ -728,9 +914,10 @@ struct App {
     }
 
     std::wstring BuildHudText() const {
+        const auto diag = capture ? capture->GetUsbDiagnostics() : HD60SUsbDiagnostics{};
         if (state != ViewerState::Playing) {
             std::wstring text = StatusText(state);
-            if (capture.usbDiagnostics.IsSpeedBelowSuperSpeed()) {
+            if (state != ViewerState::Usb2Limited && diag.IsSpeedBelowSuperSpeed()) {
                 text += L" · ⚠ USB 2.0 (requiere USB 3.0)";
             }
             return text;
@@ -745,22 +932,26 @@ struct App {
         }
         wchar_t buf[320]{};
         const wchar_t* modeTag = stats.tearingActive ? L"VRR" : (stats.usingCompositionSwapChain ? L"Flip·DComp" : L"Flip");
-        const wchar_t* speedWarn = capture.usbDiagnostics.IsSpeedBelowSuperSpeed() ? L" · ⚠ USB 2.0" : L"";
+        const wchar_t* backendTag = (capture && capture->IsWinUsbBackend())
+            ? (diag.winUsbBulkActive ? L" · WinUSB·Bulk" : L" · WinUSB·Isoc")
+            : L"";
+        const wchar_t* speedWarn = diag.IsSpeedBelowSuperSpeed() ? L" · ⚠ USB 2.0" : L"";
         if (stats.avgLatencyMs > 0.0) {
-            std::swprintf(buf, 320, L"%dx%d · %.1f fps · %.1f ms (máx %.1f) · desc %llu · %ls%ls",
+            std::swprintf(buf, 320, L"%dx%d · %.1f fps · %.1f ms (máx %.1f) · desc %llu · %ls%ls%ls",
                           w, h, fps, stats.avgLatencyMs, stats.maxLatencyMs,
                           static_cast<unsigned long long>(mailbox.DroppedFrames()),
-                          modeTag, speedWarn);
+                          modeTag, backendTag, speedWarn);
         } else {
-            std::swprintf(buf, 320, L"%dx%d · %.1f fps · desc %llu · %ls%ls",
+            std::swprintf(buf, 320, L"%dx%d · %.1f fps · desc %llu · %ls%ls%ls",
                           w, h, fps,
                           static_cast<unsigned long long>(mailbox.DroppedFrames()),
-                          modeTag, speedWarn);
+                          modeTag, backendTag, speedWarn);
         }
         return buf;
     }
 
     void PushOverlaySnapshot(HWND) {
+        const auto diag = capture ? capture->GetUsbDiagnostics() : HD60SUsbDiagnostics{};
         OverlaySnapshot snap{};
         snap.barVisible = barVisible && !clickThroughActive;
         snap.hudVisible = prefs.hudVisible && !clickThroughActive;
@@ -769,9 +960,9 @@ struct App {
         snap.muted = prefs.muted;
         snap.audioAvailable = true;
         snap.audioDeviceLabel = audioController.ActiveDeviceName();
-        snap.hd60sAudioInputAvailable = capture.usbDiagnostics.analogAudioSupported;
-        snap.hd60sAnalogAudioActive = (capture.usbDiagnostics.activeAudioInput == HD60SAudioInput::Analog35mm);
-        snap.usbSpeedWarning = !clickThroughActive && capture.usbDiagnostics.IsSpeedBelowSuperSpeed();
+        snap.hd60sAudioInputAvailable = diag.analogAudioSupported;
+        snap.hd60sAnalogAudioActive = (diag.activeAudioInput == HD60SAudioInput::Analog35mm);
+        snap.usbSpeedWarning = !clickThroughActive && diag.IsSpeedBelowSuperSpeed();
         if (snap.usbSpeedWarning) {
             snap.usbWarningText = L"⚠ Enlace USB 2.0 detectado — conecta la HD60 S a un puerto/cable USB 3.0 SuperSpeed";
         }
@@ -915,7 +1106,8 @@ struct App {
         audioController.SetPlaybackActive(next == ViewerState::Playing);
         std::fwprintf(stderr, L"%ls\n", next == ViewerState::Playing ? L"Señal activa" : StatusText(next));
         EvaluatePowerState(window, next == ViewerState::Playing ? L"señal activa" : StatusText(next));
-        if (prefs.hudVisible || capture.usbDiagnostics.IsSpeedBelowSuperSpeed()) {
+        const auto diag = capture ? capture->GetUsbDiagnostics() : HD60SUsbDiagnostics{};
+        if (prefs.hudVisible || diag.IsSpeedBelowSuperSpeed()) {
             PushOverlaySnapshot(window);
         }
     }
@@ -923,9 +1115,19 @@ struct App {
     void Disconnect(HWND window, ViewerState reason) {
         KillTimer(window, captureTimer);
         KillTimer(window, hotplugReconnectTimer);
-        capture.Stop(audioController);
+        if (capture) {
+            capture->Stop(audioController);
+        }
+        mailbox.ClearPending();
+        if (auto* rb = audioController.RingBuffer()) {
+            rb->Reset(false);
+        }
         RefreshUsbDiagnostics(nullptr);
         SetState(window, reason);
+        // Always refresh the SwapChain status screen when transitioning to non-playing states.
+        renderer.SetStatusText(BuildStatusMessage(reason).c_str());
+        renderer.SetActive(false);
+        EvaluatePowerState(window, StatusText(reason));
         PushOverlaySnapshot(window);
         if (probe.durationMs == 0 || probe.keepWindow) {
             SetTimer(window, captureTimer, retryMs, nullptr);
@@ -933,67 +1135,97 @@ struct App {
     }
 
     void ReadSignal(HWND window) {
-        const ULONGLONG now = GetTickCount64();
-        const uint64_t currentReceived = mailbox.ReceivedFrames();
-        if (currentReceived != lastObservedReceivedFrames) {
-            lastObservedReceivedFrames = currentReceived;
-            lastFrameActivityTick = now;
+        if (!capture) {
+            return;
         }
-        const bool framesStalled = (now - lastFrameActivityTick) >= frameStallTimeoutMs;
-
-        LONG locked = 0;
-        const HRESULT result = capture.signalDecoder
-            ? capture.signalDecoder->get_HorizontalLocked(&locked) : E_NOINTERFACE;
-        if (result == S_OK) {
-            if (!locked) {
-                SetState(window, ViewerState::NoSignal);
-            } else if (framesStalled) {
-                if (!IsSourcePresent(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S")) {
-                    Disconnect(window, ViewerState::Missing);
-                } else {
-                    SetState(window, ViewerState::NoSignal);
-                }
-            } else {
-                SetState(window, ViewerState::Playing);
-            }
-        } else if (ErrorState(result) == ViewerState::Missing) {
-            Disconnect(window, ViewerState::Missing);
-        } else if (!IsSourcePresent(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S")) {
-            Disconnect(window, ViewerState::Missing);
-        } else if (framesStalled) {
-            SetState(window, ViewerState::NoSignal);
-        } else if (state != ViewerState::NoSignal || result == E_NOINTERFACE) {
-            SetState(window, ViewerState::Playing);
+        const CapturePollResult poll = capture->PollSignal(
+            mailbox, lastObservedReceivedFrames, lastFrameActivityTick, state);
+        if (poll.shouldDisconnect) {
+            Disconnect(window, poll.disconnectReason);
+        } else {
+            SetState(window, poll.nextState);
         }
     }
 
     bool Connect(HWND window) {
         KillTimer(window, captureTimer);
         KillTimer(window, hotplugReconnectTimer);
+        if (!capture) {
+            capture = CreateSelectedBackend();
+        }
         connecting = true;
-        try {
-            const HD60SAudioInput desiredInput = (prefs.hd60sAudioInput == 1u)
-                ? HD60SAudioInput::Analog35mm
-                : HD60SAudioInput::Hdmi;
-            capture.Start(window, mailbox, renderer, audioController, previewVideo,
-                          persistPreferences, desiredInput);
+
+        CaptureStartOptions opts{};
+        opts.window = window;
+        opts.graphMessage = graphMessage;
+        opts.backendStateMessage = backendStateMessage;
+        opts.previewVideo = previewVideo;
+        opts.applyPersistedAudioInput = persistPreferences;
+        opts.desiredAudioInput = (prefs.hd60sAudioInput == 1u)
+            ? HD60SAudioInput::Analog35mm
+            : HD60SAudioInput::Hdmi;
+        opts.winUsbTransport = EffectiveWinUsbBulk()
+            ? WinUsbTransportMode::Bulk
+            : WinUsbTransportMode::Isochronous;
+
+        const CaptureStartResult startRes = capture->Start(opts, mailbox, renderer, audioController);
+        if (startRes.started) {
             lastObservedReceivedFrames = mailbox.ReceivedFrames();
             lastFrameActivityTick = GetTickCount64();
             ReadSignal(window);
             PushOverlaySnapshot(window);
-        } catch (const CaptureError& error) {
-            const auto reason = ErrorState(error.code);
-            if (state != reason) {
-                std::fwprintf(stderr, L"%ls (0x%08lX)\n", error.operation, static_cast<unsigned long>(error.code));
+        } else {
+            if (state != startRes.failureState) {
+                std::fwprintf(stderr, L"%ls (0x%08lX)\n",
+                              startRes.operation.empty() ? L"Error de captura" : startRes.operation.c_str(),
+                              static_cast<unsigned long>(startRes.errorCode));
             }
-            Disconnect(window, reason);
+            if (startRes.failureState == ViewerState::WinUsbDriverRequired) {
+                std::fwprintf(stderr,
+                              L"Guía WinUSB: sustituye el driver de VID 0x0FD9 por WinUSB con Zadig "
+                              L"(aviso: oculta la HD60 S en OBS/4K Capture Utility) o vuelve a CY3014.X64.\n");
+            }
+            Disconnect(window, startRes.failureState);
         }
         connecting = false;
-        if (capture.control) {
+        if (capture && capture->IsRunning()) {
             SetTimer(window, captureTimer, signalPollMs, nullptr);
-            PostMessageW(window, graphMessage, 0, 0);
+            if (!capture->IsWinUsbBackend()) {
+                PostMessageW(window, graphMessage, 0, 0);
+            }
         }
-        return capture.control != nullptr;
+        return capture && capture->IsRunning();
+    }
+
+    void SwitchCaptureBackend(HWND window, CaptureBackendPreference newPref, bool newBulk) {
+        KillTimer(window, captureTimer);
+        KillTimer(window, hotplugReconnectTimer);
+
+        if (capture) {
+            capture->Stop(audioController);
+        }
+        mailbox.ClearPending();
+        mailbox.ResetMetrics();
+        audioController.SetPlaybackActive(false);
+        if (auto* rb = audioController.RingBuffer()) {
+            rb->Reset(false);
+        }
+        renderer.SetActive(false);
+
+        hasCliBackendOverride = false;
+        cliBulkOverride = false;
+        prefs.captureBackendPreference = newPref;
+        prefs.winUsbBulkTransport = newBulk;
+        PersistPreferencesNow(window);
+
+        state = ViewerState::Connecting;
+        capture = CreateSelectedBackend();
+        RefreshUsbDiagnostics(nullptr);
+        renderer.SetStatusText(BuildStatusMessage(state).c_str());
+        EvaluatePowerState(window, L"cambio de backend");
+        PushOverlaySnapshot(window);
+
+        Connect(window);
     }
 
     void SnapWindowToAspectRatio(HWND window) {
@@ -1249,10 +1481,11 @@ struct App {
     }
 
     void SetHD60SAudioInput(HWND window, HD60SAudioInput mode) {
-        if (!capture.usbDiagnostics.analogAudioSupported) {
+        const auto diag = capture ? capture->GetUsbDiagnostics() : HD60SUsbDiagnostics{};
+        if (!capture || !diag.analogAudioSupported) {
             return;
         }
-        if (capture.SetAudioInput(mode)) {
+        if (capture->SetAudioInput(mode)) {
             prefs.hd60sAudioInput = (mode == HD60SAudioInput::Analog35mm) ? 1u : 0u;
             PersistPreferencesNow(window);
             std::fwprintf(stderr, L"Entrada de audio HD60 S: %ls\n", HD60SAudioInputLabel(mode));
@@ -1265,45 +1498,133 @@ struct App {
     }
 
     void ToggleHD60SAudioInput(HWND window) {
-        if (!capture.usbDiagnostics.analogAudioSupported) {
+        const auto diag = capture ? capture->GetUsbDiagnostics() : HD60SUsbDiagnostics{};
+        if (!capture || !diag.analogAudioSupported) {
             return;
         }
-        const HD60SAudioInput next = (capture.usbDiagnostics.activeAudioInput == HD60SAudioInput::Analog35mm)
+        const HD60SAudioInput next = (diag.activeAudioInput == HD60SAudioInput::Analog35mm)
             ? HD60SAudioInput::Hdmi
             : HD60SAudioInput::Analog35mm;
         SetHD60SAudioInput(window, next);
     }
 
-    std::wstring BuildUsbDiagnosticsBlock() const {
-        const auto& diag = capture.usbDiagnostics;
-        if (!diag.connected || diag.productId == 0) {
-            return L"Diagnóstico USB (HD60 S):\n  • Estado: no detectada en el bus USB";
+    void ShowWinUsbGuideDialog(HWND window) {
+        const auto diag = capture ? capture->GetUsbDiagnostics() : QueryHD60SUsbDiagnostics();
+        wchar_t deviceSummary[320]{};
+        if (diag.connected) {
+            std::swprintf(
+                deviceSummary, 320,
+                L"Dispositivo detectado: VID 0x%04X · PID 0x%04X (%ls)\n"
+                L"Controlador actual en Windows: %ls · Arquitectura compilada: %ls",
+                diag.vendorId,
+                diag.productId,
+                HD60SGenerationLabel(diag.generation),
+                diag.driverService.empty() ? L"desconocido" : diag.driverService.c_str(),
+                IsArm64CompileTarget() ? L"Windows 11 ARM64" : L"Windows 11 x64");
+        } else {
+            std::swprintf(
+                deviceSummary, 320,
+                L"Dispositivo detectado: HD60 S no conectada actualmente\n"
+                L"Arquitectura compilada: %ls",
+                IsArm64CompileTarget() ? L"Windows 11 ARM64" : L"Windows 11 x64");
         }
-        wchar_t usbBuf[768]{};
+
+        wchar_t msg[3072]{};
+        std::swprintf(
+            msg, 3072,
+            L"Modo WinUSB en espacio de usuario (resiliencia y Windows 11 ARM64)\n\n"
+            L"%ls\n\n"
+            L"⚠ AVISO IMPORTANTE (Windows 11 x64):\n"
+            L"  • Sustituir el controlador oficial CY3014.X64.SYS por WinUSB mediante Zadig\n"
+            L"    hará que OBS Studio y Elgato 4K Capture Utility dejen de detectar la HD60 S\n"
+            L"    hasta que restaures el controlador original.\n"
+            L"  • Requiere permisos de Administrador y Windows Update puede restaurar el\n"
+            L"    controlador oficial tras actualizaciones del sistema.\n\n"
+            L"Cómo instalar WinUSB con Zadig (https://zadig.akeo.ie/):\n"
+            L"  1. Descarga y ejecuta Zadig como Administrador.\n"
+            L"  2. Menú Options → marca «List All Devices».\n"
+            L"  3. Selecciona «Game Capture HD60 S» verificando USB ID: VID 0FD9\n"
+            L"     (PID 004F, 005E, 0074 en Gen 1 o PID 0076 en Gen 2).\n"
+            L"  4. En el selector de controlador destino elige «WinUSB» (NO libusbK).\n"
+            L"  5. Pulsa «Replace Driver» y espera a que ReCapture reconecte la tarjeta.\n\n"
+            L"Cómo restaurar el controlador oficial CY3014.X64.SYS:\n"
+            L"  1. Abre el Administrador de dispositivos → «Dispositivos de bus serie universal».\n"
+            L"  2. Clic derecho en «Game Capture HD60 S» → Desinstalar dispositivo\n"
+            L"     (marca «Intentar quitar el controlador de este dispositivo»).\n"
+            L"     Alternativa: Actualizar controlador → Examinar mi PC → Elegir de una lista →\n"
+            L"     seleccionar «Game Capture HD60 S» (Elgato / CY3014.X64).\n"
+            L"  3. Desconecta y reconecta el cable USB (o reinstala el paquete oficial de Elgato)\n"
+            L"     y cambia ReCapture a «Automático» o «Controlador oficial (CY3014.X64)».",
+            deviceSummary);
+
+        menuTracking = true;
+        KillTimer(window, uiHideTimer);
+        MessageBoxW(window, msg, L"ReCapture — Guía WinUSB (Zadig) y restauración", MB_OK | MB_ICONINFORMATION);
+        menuTracking = false;
+        ArmUiHideTimer(window);
+    }
+
+    std::wstring BuildUsbDiagnosticsBlock() const {
+        const auto diag = capture ? capture->GetUsbDiagnostics() : HD60SUsbDiagnostics{};
+        const wchar_t* backendLabel = capture ? capture->BackendName() : L"Ninguno";
+        if (!diag.connected || diag.productId == 0) {
+            return std::wstring(L"Diagnóstico USB (HD60 S):\n  • Backend activo: ")
+                + backendLabel
+                + L"\n  • Estado: no detectada en el bus USB";
+        }
+        wchar_t usbBuf[1024]{};
         const wchar_t* speedAlert = diag.IsSpeedBelowSuperSpeed()
             ? L" ⚠️ ALERTA: enlace USB 2.0 (requiere USB 3.0 SuperSpeed)"
             : L"";
-        const wchar_t* drvText = diag.driverVersion.empty() ? L"CY3014.X64" : diag.driverVersion.c_str();
+        const std::wstring serviceText = diag.driverService.empty() ? L"CY3014.X64" : diag.driverService;
+        const std::wstring drvVerText = diag.driverVersion.empty() ? serviceText : (serviceText + L" (" + diag.driverVersion + L")");
         const wchar_t* audioInText = diag.analogAudioSupported
             ? HD60SAudioInputLabel(diag.activeAudioInput)
             : L"Audio HDMI (conmutador 3,5 mm no disponible)";
-        std::swprintf(
-            usbBuf, 768,
-            L"Diagnóstico USB (HD60 S):\n"
-            L"  • Dispositivo: VID 0x%04X · PID 0x%04X (%ls)\n"
-            L"  • Velocidad USB: %ls%ls\n"
-            L"  • Controlador / Puerto: CY3014.X64 (%ls) · Puerto %u\n"
-            L"  • Entrada de audio: %ls\n"
-            L"  • Estado del enlace: %ls",
-            diag.vendorId,
-            diag.productId,
-            HD60SGenerationLabel(diag.generation),
-            HD60SUsbSpeedLabel(diag.usbSpeed),
-            speedAlert,
-            drvText,
-            diag.portNumber,
-            audioInText,
-            LinkStateLabel());
+        if (capture && capture->IsWinUsbBackend()) {
+            std::swprintf(
+                usbBuf, 1024,
+                L"Diagnóstico USB (HD60 S):\n"
+                L"  • Backend activo: %ls\n"
+                L"  • Dispositivo: VID 0x%04X · PID 0x%04X (%ls)\n"
+                L"  • Velocidad USB: %ls%ls\n"
+                L"  • Controlador / Puerto: %ls · Puerto %u\n"
+                L"  • Entrada de audio: %ls\n"
+                L"  • Transferencias / Errores USB: %llu / %llu\n"
+                L"  • Estado del enlace: %ls",
+                backendLabel,
+                diag.vendorId,
+                diag.productId,
+                HD60SGenerationLabel(diag.generation),
+                HD60SUsbSpeedLabel(diag.usbSpeed),
+                speedAlert,
+                drvVerText.c_str(),
+                diag.portNumber,
+                audioInText,
+                static_cast<unsigned long long>(diag.usbTransferCount),
+                static_cast<unsigned long long>(diag.usbErrorCount),
+                LinkStateLabel());
+        } else {
+            std::swprintf(
+                usbBuf, 1024,
+                L"Diagnóstico USB (HD60 S):\n"
+                L"  • Backend activo: %ls\n"
+                L"  • Dispositivo: VID 0x%04X · PID 0x%04X (%ls)\n"
+                L"  • Velocidad USB: %ls%ls\n"
+                L"  • Controlador / Puerto: %ls · Puerto %u\n"
+                L"  • Entrada de audio: %ls\n"
+                L"  • Estado del enlace: %ls",
+                backendLabel,
+                diag.vendorId,
+                diag.productId,
+                HD60SGenerationLabel(diag.generation),
+                HD60SUsbSpeedLabel(diag.usbSpeed),
+                speedAlert,
+                drvVerText.c_str(),
+                diag.portNumber,
+                audioInText,
+                LinkStateLabel());
+        }
         return usbBuf;
     }
 
@@ -1366,7 +1687,8 @@ struct App {
             AspectRatioModeLabel(prefs.aspectRatioMode),
             prefs.clickThroughOpacityPercent);
 
-        const UINT iconFlag = capture.usbDiagnostics.IsSpeedBelowSuperSpeed()
+        const auto diagForIcon = capture ? capture->GetUsbDiagnostics() : HD60SUsbDiagnostics{};
+        const UINT iconFlag = diagForIcon.IsSpeedBelowSuperSpeed()
             ? MB_ICONWARNING
             : MB_ICONINFORMATION;
         menuTracking = true;
@@ -1449,12 +1771,14 @@ struct App {
         HMENU opacityMenu = CreatePopupMenu();
         HMENU audioMenu = CreatePopupMenu();
         HMENU audioInputMenu = CreatePopupMenu();
-        if (!menu || !aspectMenu || !opacityMenu || !audioMenu || !audioInputMenu) {
+        HMENU backendMenu = CreatePopupMenu();
+        if (!menu || !aspectMenu || !opacityMenu || !audioMenu || !audioInputMenu || !backendMenu) {
             if (menu) DestroyMenu(menu);
             if (aspectMenu) DestroyMenu(aspectMenu);
             if (opacityMenu) DestroyMenu(opacityMenu);
             if (audioMenu) DestroyMenu(audioMenu);
             if (audioInputMenu) DestroyMenu(audioInputMenu);
+            if (backendMenu) DestroyMenu(backendMenu);
             return;
         }
 
@@ -1482,9 +1806,10 @@ struct App {
         AppendAudioMenuItems(audioMenu, audioDevices);
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(audioMenu), L"Salida de audio");
 
-        const bool inputSupported = capture.usbDiagnostics.analogAudioSupported;
+        const auto usbDiag = capture ? capture->GetUsbDiagnostics() : HD60SUsbDiagnostics{};
+        const bool inputSupported = usbDiag.analogAudioSupported;
         const bool analogActive = inputSupported
-            && (capture.usbDiagnostics.activeAudioInput == HD60SAudioInput::Analog35mm);
+            && (usbDiag.activeAudioInput == HD60SAudioInput::Analog35mm);
         AppendMenuW(audioInputMenu,
                     MF_STRING | (!analogActive ? MF_CHECKED : 0) | (inputSupported ? 0 : MF_GRAYED),
                     kMenuAudioInputHdmi, L"Audio HDMI");
@@ -1497,6 +1822,29 @@ struct App {
                         L"Conmutación no confirmada por el controlador actual");
         }
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(audioInputMenu), L"Entrada de audio (HD60 S)");
+
+        const auto activePref = EffectiveBackendPreference();
+        const bool bulkActive = EffectiveWinUsbBulk();
+        AppendMenuW(backendMenu,
+                    MF_STRING | (activePref == CaptureBackendPreference::Auto ? MF_CHECKED : 0),
+                    kMenuBackendAuto, L"Automático (oficial en x64 / WinUSB en ARM64)");
+        AppendMenuW(backendMenu,
+                    MF_STRING | (activePref == CaptureBackendPreference::DirectShow ? MF_CHECKED : 0),
+                    kMenuBackendDirectShow, L"Controlador oficial Elgato (CY3014.X64 — DirectShow)");
+        AppendMenuW(backendMenu,
+                    MF_STRING | (activePref == CaptureBackendPreference::WinUsb ? MF_CHECKED : 0),
+                    kMenuBackendWinUsb, L"WinUSB en espacio de usuario (ARM64 / resiliencia)");
+        AppendMenuW(backendMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(backendMenu,
+                    MF_STRING | (!bulkActive ? MF_CHECKED : 0),
+                    kMenuWinUsbTransportIsoc, L"Transporte WinUSB: Isócrono (alt 2)");
+        AppendMenuW(backendMenu,
+                    MF_STRING | (bulkActive ? MF_CHECKED : 0),
+                    kMenuWinUsbTransportBulk, L"Transporte WinUSB: Bulk (alt 4, corrección de errores)");
+        AppendMenuW(backendMenu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(backendMenu, MF_STRING, kMenuWinUsbGuide,
+                    L"Guía de instalación WinUSB (Zadig) y restauración de CY3014.X64…");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(backendMenu), L"Backend HD60 S (avanzado)");
 
         AppendMenuW(menu, MF_STRING | (prefs.muted ? MF_CHECKED : 0), kMenuMute, L"Silenciar audio\tM");
         AppendMenuW(menu, MF_STRING | (prefs.hudVisible ? MF_CHECKED : 0), kMenuHud, L"HUD técnico\tCtrl+I");
@@ -1551,6 +1899,47 @@ struct App {
             SetHD60SAudioInput(window, HD60SAudioInput::Hdmi);
         } else if (cmd == kMenuAudioInputAnalog) {
             SetHD60SAudioInput(window, HD60SAudioInput::Analog35mm);
+        } else if (cmd == kMenuBackendAuto) {
+            SwitchCaptureBackend(window, CaptureBackendPreference::Auto, EffectiveWinUsbBulk());
+        } else if (cmd == kMenuBackendDirectShow) {
+            SwitchCaptureBackend(window, CaptureBackendPreference::DirectShow, EffectiveWinUsbBulk());
+        } else if (cmd == kMenuBackendWinUsb) {
+            const auto currentDiag = capture ? capture->GetUsbDiagnostics() : QueryHD60SUsbDiagnostics();
+            bool proceed = true;
+            if (currentDiag.connected && !currentDiag.isWinUsbDriver) {
+                menuTracking = true;
+                const int answer = MessageBoxW(
+                    window,
+                    L"El modo WinUSB en espacio de usuario requiere que la HD60 S (VID 0x0FD9) utilice "
+                    L"el controlador WinUSB en lugar del controlador oficial CY3014.X64.SYS.\n\n"
+                    L"⚠ Aviso: sustituir el controlador mediante Zadig ocultará temporalmente la capturadora "
+                    L"en OBS Studio y 4K Capture Utility hasta restaurar CY3014.X64.\n\n"
+                    L"¿Deseas activar el modo WinUSB ahora y consultar la guía paso a paso?",
+                    L"ReCapture — Activar modo WinUSB",
+                    MB_YESNO | MB_ICONWARNING);
+                menuTracking = false;
+                proceed = (answer == IDYES);
+            }
+            if (proceed) {
+                SwitchCaptureBackend(window, CaptureBackendPreference::WinUsb, EffectiveWinUsbBulk());
+                if (state == ViewerState::WinUsbDriverRequired) {
+                    ShowWinUsbGuideDialog(window);
+                }
+            }
+        } else if (cmd == kMenuWinUsbTransportIsoc || cmd == kMenuWinUsbTransportBulk) {
+            const bool nextBulk = (cmd == kMenuWinUsbTransportBulk);
+            if (nextBulk != EffectiveWinUsbBulk()) {
+                cliBulkOverride = false;
+                prefs.winUsbBulkTransport = nextBulk;
+                PersistPreferencesNow(window);
+                if (capture && capture->IsWinUsbBackend()) {
+                    SwitchCaptureBackend(window, EffectiveBackendPreference(), nextBulk);
+                } else {
+                    PushOverlaySnapshot(window);
+                }
+            }
+        } else if (cmd == kMenuWinUsbGuide) {
+            ShowWinUsbGuideDialog(window);
         } else if (HandleAudioMenuCommand(window, cmd, audioDevices)) {
             PushOverlaySnapshot(window);
         } else if (cmd >= kMenuAspectBase && cmd <= kMenuAspectBase + static_cast<UINT>(AspectRatioMode::Free)) {
@@ -1749,10 +2138,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             app->mouseTracking = true;
         }
 
+        const auto usbDiagLayout = app->capture ? app->capture->GetUsbDiagnostics() : HD60SUsbDiagnostics{};
         const OverlayLayout layout = ComputeOverlayLayout(
             app->clientWidth, app->clientHeight, app->currentDpi, app->prefs.hudVisible,
-            app->capture.usbDiagnostics.analogAudioSupported,
-            app->capture.usbDiagnostics.IsSpeedBelowSuperSpeed());
+            usbDiagLayout.analogAudioSupported,
+            usbDiagLayout.IsSpeedBelowSuperSpeed());
         if (app->draggingSlider) {
             app->prefs.volume = SliderValueFromClientX(layout, x);
             if (app->prefs.volume > 0.001f && app->prefs.muted) {
@@ -1792,10 +2182,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
         const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
         app->ShowBarAndCursor(window);
+        const auto usbDiagLayout = app->capture ? app->capture->GetUsbDiagnostics() : HD60SUsbDiagnostics{};
         const OverlayLayout layout = ComputeOverlayLayout(
             app->clientWidth, app->clientHeight, app->currentDpi, app->prefs.hudVisible,
-            app->capture.usbDiagnostics.analogAudioSupported,
-            app->capture.usbDiagnostics.IsSpeedBelowSuperSpeed());
+            usbDiagLayout.analogAudioSupported,
+            usbDiagLayout.IsSpeedBelowSuperSpeed());
         const OverlayControlId hit = HitTestFloatingBar(layout, x, y);
         if (hit == OverlayControlId::VolumeSlider) {
             app->draggingSlider = true;
@@ -1851,10 +2242,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             if (GetCapture() == window) {
                 ReleaseCapture();
             }
+            const auto usbDiagUp = app->capture ? app->capture->GetUsbDiagnostics() : HD60SUsbDiagnostics{};
             const OverlayLayout layout = ComputeOverlayLayout(
                 app->clientWidth, app->clientHeight, app->currentDpi, app->prefs.hudVisible,
-                app->capture.usbDiagnostics.analogAudioSupported,
-                app->capture.usbDiagnostics.IsSpeedBelowSuperSpeed());
+                usbDiagUp.analogAudioSupported,
+                usbDiagUp.IsSpeedBelowSuperSpeed());
             const OverlayControlId hit = HitTestFloatingBar(layout, x, y);
             app->PushOverlaySnapshot(window);
             if (hit == pressed) {
@@ -1873,10 +2265,11 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
         const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
         if (app->barVisible) {
+            const auto usbDiagUp = app->capture ? app->capture->GetUsbDiagnostics() : HD60SUsbDiagnostics{};
             const OverlayLayout layout = ComputeOverlayLayout(
                 app->clientWidth, app->clientHeight, app->currentDpi, app->prefs.hudVisible,
-                app->capture.usbDiagnostics.analogAudioSupported,
-                app->capture.usbDiagnostics.IsSpeedBelowSuperSpeed());
+                usbDiagUp.analogAudioSupported,
+                usbDiagUp.IsSpeedBelowSuperSpeed());
             if (layout.barFits && x >= layout.barWindowRect.left && x < layout.barWindowRect.right
                 && y >= layout.barWindowRect.top && y < layout.barWindowRect.bottom) {
                 return 0;
@@ -2023,53 +2416,35 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     case WM_PAINT:
         ValidateRect(window, nullptr);
         return 0;
-    case graphMessage: {
-        if (app->connecting) {
+    case graphMessage:
+    case backendStateMessage: {
+        if (app->connecting || !app->capture) {
             return 0;
         }
-        long code = 0;
-        LONG_PTR first = 0;
-        LONG_PTR second = 0;
-        bool deviceLost = false;
-        bool failed = false;
-        HRESULT failure = E_FAIL;
-        while (app->capture.events && app->capture.events->GetEvent(&code, &first, &second, 0) == S_OK) {
-            if (code == EC_DEVICE_LOST) {
-                deviceLost = true;
-            } else if (code == EC_ERRORABORT || code == EC_ERROR_STILLPLAYING) {
-                failed = true;
-                failure = static_cast<HRESULT>(first);
-            } else if (code == EC_VIDEO_SIZE_CHANGED) {
-                std::fwprintf(stderr,
-                              L"Evento DirectShow EC_VIDEO_SIZE_CHANGED: %ux%u\n",
-                              static_cast<unsigned>(LOWORD(first)),
-                              static_cast<unsigned>(HIWORD(first)));
-            }
-            app->capture.events->FreeEventParams(code, first, second);
-        }
-        if (deviceLost || failed) {
-            app->Disconnect(window, deviceLost ? ViewerState::Missing : ErrorState(failure));
+        CaptureSignalState disconnectReason = ViewerState::Missing;
+        if (app->capture->HandleBackendMessage(message, disconnectReason)) {
+            app->Disconnect(window, disconnectReason);
         }
         return 0;
     }
     case WM_DEVICECHANGE:
-        if (app->connecting) {
+        if (app->connecting || !app->capture) {
             break;
         }
         if (wParam == DBT_DEVICEREMOVECOMPLETE) {
-            if (app->capture.control && !IsSourcePresent(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S")) {
+            if (app->capture->IsRunning() && !app->capture->IsDevicePresent()) {
                 app->Disconnect(window, ViewerState::Missing);
             } else {
                 app->RefreshUsbDiagnostics(window);
             }
         } else if (wParam == DBT_DEVICEARRIVAL) {
             app->RefreshUsbDiagnostics(window);
-            if (!app->capture.control && (app->probe.durationMs == 0 || app->probe.keepWindow)) {
+            if (!app->capture->IsRunning() && (app->probe.durationMs == 0 || app->probe.keepWindow)) {
                 SetTimer(window, hotplugReconnectTimer, hotplugDebounceMs, nullptr);
             }
         } else if (wParam == DBT_DEVNODES_CHANGED) {
-            if (app->capture.control) {
-                if (!IsSourcePresent(CLSID_VideoInputDeviceCategory, L"Game Capture HD60 S")) {
+            if (app->capture->IsRunning()) {
+                if (!app->capture->IsDevicePresent()) {
                     app->Disconnect(window, ViewerState::Missing);
                 } else {
                     app->RefreshUsbDiagnostics(window);
@@ -2084,13 +2459,16 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         break;
     case WM_TIMER:
         if (wParam == probeTimer) {
-            app->probe.Tick(window, app->capture, app->audioController, app->mailbox, app->renderer, app->power,
-                            app->LinkStateLabel());
+            if (app->capture) {
+                app->probe.Tick(window, *app->capture, app->audioController, app->mailbox, app->renderer, app->power,
+                                app->LinkStateLabel());
+            }
             return 0;
         }
         if (wParam == hotplugReconnectTimer) {
             KillTimer(window, hotplugReconnectTimer);
-            if (!app->connecting && !app->capture.control && (app->probe.durationMs == 0 || app->probe.keepWindow)) {
+            if (!app->connecting && (!app->capture || !app->capture->IsRunning())
+                && (app->probe.durationMs == 0 || app->probe.keepWindow)) {
                 app->Connect(window);
             }
             return 0;
@@ -2099,7 +2477,7 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             if (app->connecting) {
                 return 0;
             }
-            if (app->capture.control) {
+            if (app->capture && app->capture->IsRunning()) {
                 app->ReadSignal(window);
                 app->EvaluatePowerState(window, L"verificacion periodica");
             } else if (app->probe.durationMs == 0 || app->probe.keepWindow) {
@@ -2152,7 +2530,9 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         app->DisableClickThrough(window);
         app->PersistPreferencesNow(window);
         app->power.Shutdown(window);
-        app->capture.Stop(app->audioController);
+        if (app->capture) {
+            app->capture->Stop(app->audioController);
+        }
         app->audioController.Shutdown();
         app->renderer.Stop();
         PostQuitMessage(0);
@@ -2161,7 +2541,14 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
-int Run(UINT probeDuration, bool previewVideo, bool keepWindow, bool allowTearing, bool cliExclusiveAudio) {
+int Run(UINT probeDuration,
+        bool previewVideo,
+        bool keepWindow,
+        bool allowTearing,
+        bool cliExclusiveAudio,
+        bool hasCliBackendOverride,
+        CaptureBackendPreference cliBackendOverride,
+        bool cliBulkOverride) {
     auto app = std::make_unique<App>();
     const bool probe = probeDuration != 0;
     const bool interactive = !probe || keepWindow;
@@ -2169,12 +2556,16 @@ int Run(UINT probeDuration, bool previewVideo, bool keepWindow, bool allowTearin
     app->probe.keepWindow = keepWindow;
     app->previewVideo = previewVideo;
     app->persistPreferences = interactive;
+    app->hasCliBackendOverride = hasCliBackendOverride;
+    app->cliBackendOverride = cliBackendOverride;
+    app->cliBulkOverride = cliBulkOverride;
     if (interactive) {
         app->prefs = LoadViewerPreferences();
     } else {
         app->prefs = ViewerPreferences{};
         app->prefs.hudVisible = false;
     }
+    app->capture = app->CreateSelectedBackend();
     const bool exclusiveAudio = cliExclusiveAudio || (interactive && app->prefs.audioExclusiveMode);
 
     const HINSTANCE instance = GetModuleHandleW(nullptr);
@@ -2306,6 +2697,9 @@ int RunFromArguments(int argc, wchar_t** argv) {
     bool keepWindow = false;
     bool allowTearing = false;
     bool cliExclusiveAudio = false;
+    bool hasCliBackendOverride = false;
+    CaptureBackendPreference cliBackendOverride = CaptureBackendPreference::Auto;
+    bool cliBulkOverride = false;
     for (int index = 1; index < argc; ++index) {
         if (wcscmp(argv[index], L"--direct-video") == 0) {
             previewVideo = false;
@@ -2313,6 +2707,14 @@ int RunFromArguments(int argc, wchar_t** argv) {
             allowTearing = true;
         } else if (wcscmp(argv[index], L"--wasapi-exclusive") == 0) {
             cliExclusiveAudio = true;
+        } else if (wcscmp(argv[index], L"--usb-winusb") == 0) {
+            hasCliBackendOverride = true;
+            cliBackendOverride = CaptureBackendPreference::WinUsb;
+        } else if (wcscmp(argv[index], L"--usb-directshow") == 0) {
+            hasCliBackendOverride = true;
+            cliBackendOverride = CaptureBackendPreference::DirectShow;
+        } else if (wcscmp(argv[index], L"--usb-bulk") == 0) {
+            cliBulkOverride = true;
         } else if (wcscmp(argv[index], L"--probe") == 0 || wcscmp(argv[index], L"--monitor") == 0) {
             keepWindow = wcscmp(argv[index], L"--monitor") == 0;
             probeDuration = 5000;
@@ -2326,14 +2728,15 @@ int RunFromArguments(int argc, wchar_t** argv) {
                 probeDuration = static_cast<UINT>(seconds) * 1000;
             }
         } else {
-            std::fputs("Uso: ReCapture [--probe [segundos] | --monitor [segundos]] [--direct-video] [--allow-tearing] [--wasapi-exclusive]\n", stderr);
+            std::fputs("Uso: ReCapture [--probe [segundos] | --monitor [segundos]] [--direct-video] [--allow-tearing] [--wasapi-exclusive] [--usb-winusb | --usb-directshow] [--usb-bulk]\n", stderr);
             return 2;
         }
     }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
         return 1;
     }
-    const int result = Run(probeDuration, previewVideo, keepWindow, allowTearing, cliExclusiveAudio);
+    const int result = Run(probeDuration, previewVideo, keepWindow, allowTearing,
+                           cliExclusiveAudio, hasCliBackendOverride, cliBackendOverride, cliBulkOverride);
     CoUninitialize();
     return result;
 }
