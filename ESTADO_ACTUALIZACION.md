@@ -7,7 +7,7 @@
 ## 1. Estado Actual
 
 - **Rama activa:** Rama 1 · Fase 3 — Endurecimiento específico de la HD60 S y cierre de la Rama 1
-- **Subfase activa:** **Subfase 3.3 (Puerta de calidad v2.0)** · **Cerradas:** Subfase 1.1 ✅, Subfase 1.2 ✅, Subfase 1.3 ✅ (`macOS ✅ / Windows ✅` — **Fase 1 cerrada**), Subfase 2.1 macOS ✅, Subfase 2.2 Windows ✅, Subfase 2.3 ✅ (`macOS ✅ / Windows ✅` — **Fase 2 cerrada**), Subfase 3.1 ✅ (`macOS ✅ / Windows ✅`), Subfase 3.2 ✅ (`Windows ✅`)
+- **Subfase activa:** **Subfase 3.3 (Puerta de calidad v2.0)** (`Windows ✅ / macOS pendiente`) · **Cerradas:** Subfase 1.1 ✅, Subfase 1.2 ✅, Subfase 1.3 ✅ (`macOS ✅ / Windows ✅` — **Fase 1 cerrada**), Subfase 2.1 macOS ✅, Subfase 2.2 Windows ✅, Subfase 2.3 ✅ (`macOS ✅ / Windows ✅` — **Fase 2 cerrada**), Subfase 3.1 ✅ (`macOS ✅ / Windows ✅`), Subfase 3.2 ✅ (`Windows ✅`)
 - **Etiqueta de referencia (solo local):** `baseline-v1.0.2` → commit `bfe2e57` (`v1.0.2`)
   > ⚠️ **No subir `baseline-v1.0.2` ni tags `v*` arbitrarios a `origin`:** [`.github/workflows/release-macos.yml`](.github/workflows/release-macos.yml) escucha `v*` y falla si no coincide con `CFBundleShortVersionString`. Por seguridad adicional, la línea base usa el prefijo `baseline-*` y permanece local.
 
@@ -24,7 +24,7 @@
 9. ~~Implementar **Subfase 2.3 Windows** (`IAudioClient3` + `IMMNotificationClient` + Real-Time Work Queue) para cerrar la Fase 2.~~ *(Completado ✅; ver Sección 3.7.1 y Walkthrough)*
 10. ~~Implementar **Subfase 3.1 Windows** (`IKsPropertySet` 3,5 mm + diagnóstico USB Gen 1/2 y velocidad `EX_V2`) para cerrar la Subfase 3.1 en ambas plataformas (`macOS ✅ / Windows ✅`).~~ *(Completado ✅; ver Sección 3.8.1 y Walkthrough)*
 11. ~~Implementar **Subfase 3.2 Windows** (backend opcional WinUSB nativo, preparación ARM64, guía Zadig y desacople `ICaptureBackend` manteniendo `CY3014.X64.SYS` intacto en x64).~~ *(Completado ✅; ver Sección 3.8.2 y Walkthrough)*
-12. **Siguiente:** **Subfase 3.3** (puerta de calidad de la Rama 1 para v2.0, incluyendo sonda sostenida `--probe 1800` y 20 ciclos hot-plug).
+12. **Siguiente:** **Subfase 3.3 (`Windows ✅ / macOS pendiente`)** — Windows 11 validado (resistencia 1 h, 20 ciclos hot-plug, HiDPI multimonitor y compilación x64/ARM64); pendiente completar la puerta de calidad en **macOS (Mac mini M4)** para cerrar la Rama 1 y preparar el corte `v2.0.0`.
 
 ---
 
@@ -182,6 +182,19 @@
 | **Compilación portable x64 / ARM64 (`0` warnings)** | Solo x64 (`ReCapture.exe`) | **`build\ReCapture.exe` (`IMAGE_FILE_MACHINE_AMD64`) + `build\ReCapture-arm64.exe` (`IMAGE_FILE_MACHINE_ARM64`)** con `9` recursos COFF (`ICON`, `MANIFEST`, `RCDATA 102 = 443 777` B) |
 | **Pruebas unitarias / protocolo + smoke `--usb-winusb`** | `6/6 PASS` | **`5/5 PASS`** (`checked=9957 skippedStd=43 blocked=0`, Gen 1/2 bringup, `CS42L51`, BT.656 `1080p60 → 720p60 → 1080i` + `48/24 kHz`, Registro/ARM64/RCDATA + gate no destructivo `WinUsbDriverRequired`) y `--usb-winusb --probe 5` (`ExitCode=1` limpio) |
 
+### 3.9 Métricas verificadas tras Subfase 3.3 — Windows 11 (Puerta de calidad v2.0, resistencia 1 h + hot-plug + HiDPI + x64/ARM64)
+
+| Métrica | Referencia previa (Subfase 3.2 / v1.0) | **Subfase 3.3 Windows (`Windows ✅ / macOS pendiente`)** (`build/metrics/windows-subfase3.3-soak-{probe.log,resources.csv}`) |
+| :--- | :--- | :--- |
+| **Duración / Peor intervalo ~1 s** | `25,00 s` · `59,0 fps` | **`3600,09 s` (1 h continua)** · `57,0 fps` (`59,935 fps` medios) |
+| **Fotogramas recibidos / presentados / descartes** | `1495` / `1495` / `0` | **`215 784` / `215 771` / `12`** (`0,0056 %`, **`99,994 %`** integridad; `0` cambios de formato, `0` reasignaciones GPU) |
+| **Latencia recepción → presentación** | `1,75 ms` media · `6,75 ms` máx. | **`1,53 ms` media · `19,10 ms` máx.** (`FlipDiscard (DirectComposition)`, `MaxFrameLatency=1`, `BufferCount=2`) |
+| **Audio WASAPI (`IAudioClient3` + RTWQ)** | `0` / `0 ms` (búfer `17 %`) | **`0` interrupciones / `0 ms` silencio** (`1` discontinuidad inicial, búfer `20 %`, `48000 Hz`, periodo `480` muestras / `10,00 ms`) |
+| **CPU media (1 h, 12 hilos lógicos)** | Ref. v1.0 30 min: `0,90 %` | **`0,79 %` total** (`343,05 s / 3601 s` = `9,53 %` de 1 núcleo; rango por minuto `0,64 % – 1,01 %`) |
+| **RAM privada / WorkingSet / Handles / Hilos (1 h)** | Ref. v1.0 30 min: `244,1–256,9 MiB` | **`PrivateMB`**: `120,85 MB` (`t=300 s`) → `120,90 MB` (`t=840 s`) → escalón único `+4,94 MB` en `t=900 s` (`125,84 MB`) → **`126,19 MB` (`t=3541 s`)** (**`+5,34 MB` bruto** tras calentamiento; **`+0,35 MB` en los 45 min estacionarios** y **`+0,01 MB` en los últimos 28 min**). **`WorkingSetMB`**: `129,09` (`60 s`) / `123,76` (`300 s`) → `137,20 MB` (`3541 s`). **Hilos:** `15–16`. **Handles:** clavados en **`718`** (`t=900 s → 3541 s`, `675` al cerrar). **Sin fugas.** |
+| **PresentMon + Compilación x64/ARM64 + CI** | `Hardware Composed: Independent Flip` | **PresentMon** certificado en Subfase 2.2 (`100 % Hardware Composed: Independent Flip`, `2,19 ms` `MsUntilDisplayed`); `.\build.ps1` (`x64`) y `.\build.ps1 -Arch arm64` (`ARM64`) con **`0` warnings** y recursos COFF (`ICON`, `GROUP_ICON`, `MANIFEST`, `RCDATA`); `.github/workflows/release-macos.yml` limpio |
+| **Pruebas manuales Windows 11** | N/A | **20 ciclos hot-plug HDMI/USB: Pass** · **HiDPI multimonitor (`PerMonitorV2`) + paridad UI/audio: Pass** |
+
 ---
 
 ## 4. Decisiones Arquitectónicas Registradas
@@ -223,3 +236,4 @@
 - **Subfase 2.3 — Motor Core Audio AUHAL / WASAPI `IAudioClient3`, selector de salida y hot-plug (`macOS ✅ / Windows ✅` — Fase 2 cerrada):** Artifact macOS [`walkthrough.md`](file:///Users/ggallo/.gemini/antigravity/brain/a5a78405-3e97-4471-8349-6f8f082dff72/walkthrough.md) (`build/metrics/macos-subfase2.3-{oslog,resources,pmset}.txt`) · Artifact Windows [`walkthrough.md`](file:///C:/Users/GGA09/.gemini/antigravity/brain/64c79dbe-c137-4e1b-8750-35195c5844e6/walkthrough.md) (`build/metrics/windows-subfase2.3-probe25.log`).
 - **Subfase 3.1 — Endurecimiento HD60 S: Gen 1/2, modo Bulk, entrada 3,5 mm y diagnóstico USB (`macOS ✅ / Windows ✅`):** Artifact macOS [`walkthrough.md`](file:///Users/ggallo/.gemini/antigravity/brain/367e17f2-5a56-4f41-847c-8ee780eada46/walkthrough.md) (`build/metrics/macos-subfase3.1-{probe-oslog,isoc-oslog,isoc-resources,bulk-oslog,bulk-resources}.txt`) · Artifact Windows [`walkthrough.md`](file:///C:/Users/GGA09/.gemini/antigravity/brain/e055a65b-cf3d-4b5e-be9b-a8a6c4721cc5/walkthrough.md) (`build/metrics/windows-subfase3.1-probe25.log`).
 - **Subfase 3.2 — Backend opcional WinUSB nativo y preparación ARM64 (`Windows ✅`):** Artifact Windows [`walkthrough.md`](file:///C:/Users/GGA09/.gemini/antigravity/brain/19e190b0-3906-4ec2-a7eb-fbdd4dbab511/walkthrough.md) (`build/metrics/windows-subfase3.2-probe25.log`).
+- **Subfase 3.3 — Puerta de calidad v2.0 (`Windows ✅ / macOS pendiente`):** Artifact Windows [`walkthrough.md`](file:///C:/Users/GGA09/.gemini/antigravity/brain/f5d6a51b-3551-4b95-80a7-647b8dc1ec5b/walkthrough.md) (`build/metrics/windows-subfase3.3-soak-probe.log`, `build/metrics/windows-subfase3.3-soak-resources.csv`).
