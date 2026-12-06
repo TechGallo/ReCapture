@@ -1008,7 +1008,7 @@ final class ProbeWindow: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // display-referred encoding so ColorSync can match the monitor.
         metalLayer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         // Double buffering + non-transactional presentation bounds queued GPU latency.
-        metalLayer.maximumDrawableCount = pacingMode.maximumDrawableCount
+        metalLayer.maximumDrawableCount = pacingMode.maximumDrawableCount(isFullscreen: false)
         metalLayer.presentsWithTransaction = false
         metalLayer.displaySyncEnabled = pacingMode.displaySyncEnabled(isFullscreen: false)
         metalLayer.drawableSize = CGSize(width: LatestFrameMailbox.defaultWidth, height: LatestFrameMailbox.defaultHeight)

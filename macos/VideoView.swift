@@ -11,9 +11,9 @@ enum DisplayPacingMode: String, Sendable {
 
     static let defaultsKey = "DisplayPacingMode"
 
-    var maximumDrawableCount: Int {
+    func maximumDrawableCount(isFullscreen: Bool) -> Int {
         switch self {
-        case .directLowLatency: return 2
+        case .directLowLatency: return isFullscreen ? 3 : 2
         case .displayLinkEfficiency, .displayLinkLowLatency: return 3
         }
     }
@@ -203,7 +203,7 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
         var totalDropped: UInt64 = 0
         var snapshot = VideoTelemetrySnapshot()
 
-        mutating func resetForFormatChange(width: Int, height: Int) {
+        mutating func resetInterval() {
             count = 0
             first = 0
             total = 0
@@ -213,6 +213,10 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
             hudFirst = 0
             hudTotal = 0
             hudWorst = 0
+        }
+
+        mutating func resetForFormatChange(width: Int, height: Int) {
+            resetInterval()
             snapshot.width = width
             snapshot.height = height
             snapshot.measuredFPS = 0
@@ -347,7 +351,7 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
     @MainActor
     func configurePresentation(enabled: Bool, mode: DisplayPacingMode,
                                screenMaxFPS: Int, isFullscreen: Bool) {
-        let targetDrawables = mode.maximumDrawableCount
+        let targetDrawables = mode.maximumDrawableCount(isFullscreen: isFullscreen)
         if metalLayer.maximumDrawableCount != targetDrawables {
             metalLayer.maximumDrawableCount = targetDrawables
         }
@@ -392,6 +396,7 @@ final class VideoRenderer: NSObject, CAMetalDisplayLinkDelegate, @unchecked Send
             if !enabled {
                 self.drainGPUOnRenderThread()
                 CVMetalTextureCacheFlush(self.textureCache, 0)
+                self.metrics.withLock { $0.resetInterval() }
             } else if useDirect && self.mailbox.hasPendingFrame {
                 self.renderDirectFrame()
             }
