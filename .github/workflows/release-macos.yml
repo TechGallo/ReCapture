@@ -26,22 +26,41 @@ jobs:
           "COMPILER=$($toolchain.FullName)\bin\clang++.exe" >> $env:GITHUB_ENV
           "RESOURCE_COMPILER=$($toolchain.FullName)\bin\llvm-windres.exe" >> $env:GITHUB_ENV
           "RESOURCE_READER=$($toolchain.FullName)\bin\llvm-readobj.exe" >> $env:GITHUB_ENV
-      - name: Compilar ejecutable Windows x64 con icono
-        run: ./build.ps1 -Compiler "$env:COMPILER" -ResourceCompiler "$env:RESOURCE_COMPILER"
-      - name: Verificar recurso de icono y empaquetar
+      - name: Compilar ejecutables Windows x64 y ARM64 con recursos
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $exe = Resolve-Path 'build/ReCapture.exe'
-          $resourceReport = (& $env:RESOURCE_READER --coff-resources $exe) -join "`n"
-          if ($LASTEXITCODE -ne 0) { throw 'No se pudieron leer los recursos del ejecutable.' }
-          Write-Host $resourceReport
-          if ($resourceReport -notmatch 'ICON') { throw 'El ejecutable no contiene recursos de icono.' }
-          Compress-Archive -LiteralPath $exe -DestinationPath 'build/ReCapture-Windows-x64.zip' -Force
+          ./build.ps1 -Compiler "$env:COMPILER" -ResourceCompiler "$env:RESOURCE_COMPILER"
+          ./build.ps1 -Arch arm64 -Compiler "$env:COMPILER" -ResourceCompiler "$env:RESOURCE_COMPILER"
+      - name: Verificar recursos COFF y empaquetar
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $targets = @(
+            @{ Exe = 'build/ReCapture.exe'; Zip = 'build/ReCapture-Windows-x64.zip' },
+            @{ Exe = 'build/ReCapture-arm64.exe'; Zip = 'build/ReCapture-Windows-arm64.zip' }
+          )
+          foreach ($target in $targets) {
+            $exe = Resolve-Path $target.Exe
+            $resourceReport = (& $env:RESOURCE_READER --coff-resources $exe) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "No se pudieron leer los recursos de $($target.Exe)." }
+            Write-Host "=== $($target.Exe) ==="
+            Write-Host $resourceReport
+            foreach ($required in @('ICON', 'MANIFEST', 'RCDATA')) {
+              if ($resourceReport -notmatch $required) {
+                throw "$($target.Exe) no contiene el recurso obligatorio $required."
+              }
+            }
+            Compress-Archive -LiteralPath $exe -DestinationPath $target.Zip -Force
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ReCapture-Windows-x64
           path: build/ReCapture-Windows-x64.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ReCapture-Windows-arm64
+          path: build/ReCapture-Windows-arm64.zip
 
   release:
     needs: windows
@@ -57,9 +76,12 @@ jobs:
           set -euo pipefail
           version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' macos/Probe-Info.plist)
           test "$RELEASE_TAG" = "v$version"
+          grep -q "version=\"$version.0\"" ReCapture.manifest
           bundle=$(./macos/build-probe.sh --viewer)
           test -s "$bundle/Contents/Resources/ReCapture.icns"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$bundle/Contents/Info.plist" | grep -qx 'ReCapture'
+          test -x "$bundle/Contents/Resources/hd60s/start"
+          test -s "$bundle/Contents/Resources/hd60s/data/cold-init-replay.txt"
           codesign --verify --deep --strict "$bundle"
           mkdir -p build/releases
           ditto -c -k --keepParent "$bundle" "build/releases/ReCapture-$RELEASE_TAG-macOS-arm64.zip"
@@ -71,13 +93,30 @@ jobs:
         run: |
           set -euo pipefail
           gh run download "$GITHUB_RUN_ID" --name ReCapture-Windows-x64 --dir build/windows-release
+          gh run download "$GITHUB_RUN_ID" --name ReCapture-Windows-arm64 --dir build/windows-release
           gh release create "$RELEASE_TAG" \
             "build/releases/ReCapture-$RELEASE_TAG-macOS-arm64.zip" \
             "build/windows-release/ReCapture-Windows-x64.zip" \
+            "build/windows-release/ReCapture-Windows-arm64.zip" \
             --verify-tag --title "ReCapture $RELEASE_TAG" --notes-file - <<'NOTES'
-          ReCapture recupera la Elgato Game Capture HD60 S como visor HDMI de baja latencia para Windows y macOS.
+          ReCapture v2.0.0 renueva el visor HDMI de baja latencia para Elgato Game Capture HD60 S con paridad nativa entre **macOS (Apple Silicon)** y **Windows 11**.
 
-          Esta versión incluye aplicaciones compiladas con iconos para macOS Apple Silicon y Windows x64. La versión macOS ofrece vídeo 1080p60 y audio HDMI, pantalla completa y recuperación automática.
+          ### Novedades principales
 
-          La HD60 S necesita USB 3 SuperSpeed y una señal HDMI compatible sin HDCP. La validación de captura se ha realizado en un Mac mini M4 con una PS5 a 1080p60 SDR.
+          - **macOS (Apple Silicon — `ReCapture-v2.0.0-macOS-arm64.zip` con `ReCapture.app`, firma ad hoc):**
+            - **Pipeline en proceso Metal + `IOSurface` (`CVMetalTextureCache`):** elimina los subprocesos de demux y reduce la latencia media en ventana/minimonitor de `32,10 ms` a `11,0–12,97 ms` (`-60 %`) y la CPU media de `52,74 %` a `9,59–10,90 %` (`-79 %` a `-81 %`), con `59,95 fps` y `0` descartes en pantalla completa (`maxDrawables=3` + VSync) y RAM estable en 1 h continua (`95,7–120,8 MiB`).
+            - **Core Audio AUHAL (`128` muestras):** selector de salida de audio, rampa de ganancia de `10 ms`, `0` vaciados / `0` desbordamientos en 1 h y liberación limpia de `coreaudiod` e `IOKit` tras `10 s` sin señal u oclusión.
+            - **Minimonitor y controles:** minimonitor flotante sin bordes (`⌘T`/`⌘⇧P`), bloqueo de proporción, barra flotante adaptativa (`⌘B`), HUD técnico (`⌘I`) y persistencia de geometría.
+            - **HD60 S:** soporte Gen 1 (`MST3367`) / Gen 2 (`IT6802E`), transporte dual Isócrono o Bulk (`--usb-bulk`), conmutador en caliente HDMI ↔ 3,5 mm (*Chat Link*, `CS42L51`) y diagnóstico USB 2.0/3.0.
+
+          - **Windows 11 (`ReCapture-Windows-x64.zip` con `ReCapture.exe` y vista previa `ReCapture-Windows-arm64.zip` con `ReCapture-arm64.exe`):**
+            - **Motor D3D11 + DXGI `FLIP_DISCARD` (`MaxFrameLatency = 1`) + DirectComposition:** `1,53 ms` de latencia media y `99,994 %` de integridad en 1 h continua (`215 771` fotogramas, `0,79 %` CPU media en 12 hilos, RAM estable), certificado al `100 %` `Hardware Composed: Independent Flip` en Intel PresentMon (`2,19 ms` `MsUntilDisplayed` con `--allow-tearing`).
+            - **Audio WASAPI `IAudioClient3` + Real-Time Work Queue:** periodo de `10,0 ms`, `0` interrupciones / `0 ms` de silencio en 1 h, selector de salida, reconexión automática y modo exclusivo opcional.
+            - **Interfaz HiDPI (`PerMonitorV2`) y controles GPU:** barra flotante (`Ctrl+B`), HUD técnico (`Ctrl+I`), minimonitor sin bordes *Always-on-Top* (`Ctrl+T`), clic transparente (`Ctrl+Shift+T`), bloqueo de aspecto y persistencia en el Registro.
+            - **HD60 S y resiliencia:** control de energía (`SetThreadExecutionState`), recuperación ante cambios HDMI y hot-plug USB (20/20 ciclos), diagnóstico USB sin administrador, conmutador en caliente HDMI ↔ 3,5 mm (`IKsPropertySet`) y backend WinUSB nativo opcional (`--usb-winusb`, sin modificar `CY3014.X64.SYS` en x64).
+            - **Windows 11 ARM64 (vista previa):** `ReCapture-arm64.exe` sobre WinUSB nativo (requiere vincular la HD60 S a WinUSB vía Zadig; guía integrada en la aplicación).
+
+          ### Requisitos y validación
+
+          La HD60 S requiere **USB 3 SuperSpeed** y una señal HDMI compatible sin HDCP. Validación realizada con una PS5 a 1080p60 SDR (resistencia continua de 1 h + 20 ciclos hot-plug) en un Mac mini M4 con macOS 27.2 y Windows 11 x64.
           NOTES

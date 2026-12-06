@@ -1649,7 +1649,7 @@ struct App {
         wchar_t msg[2560]{};
         std::swprintf(
             msg, 2560,
-            L"ReCapture — Visor HDMI de baja latencia (Windows 11)\n\n"
+            L"ReCapture v2.0.0 — Visor HDMI de baja latencia (Windows 11)\n\n"
             L"%ls\n\n"
             L"Señal: %dx%d · %.2f fps\n"
             L"Presentación: DXGI FlipDiscard (%ls), Latencia=1, Búferes=%u%ls\n"
